@@ -1,0 +1,33 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.DS_Store
+.venv/
+.venv-win-*/
+
+# Local state and transport output
+*.sqlite3
+transport-root/
+state-root/
+protocol_v1/
+
+# Local credentials, keys, and certificates
+.secrets/
+.env
+.env.*
+*.key
+*.pem
+*.pfx
+*.p12
+anyshare_bidir_sync/assets/*.pem
+
+# Generated build output
+packaging/build-output/
+macOS/AnyShareNativeMac/.build/
+macOS/AnyShareNativeMac/DerivedData/
+macOS/AnyShareNativeMac/artifacts/
+macOS/AnyShareNativeMac/*.log
+windows/AnyShareNativeWindows/build/
+.build/
+.tmp-module-cache/

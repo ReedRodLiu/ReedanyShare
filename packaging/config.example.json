@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "server_url": "https://anyshare.example.invalid",
+  "username": "replace-with-username",
+  "local_root": "C:\\Users\\YOURNAME\\AnyShareSync",
+  "auth_mode": "web-oauth",
+  "sync_mode": "direct",
+  "remote_root_docid": null,
+  "ca_bundle": null,
+  "tls_pinned_leaf_certificate": null,
+  "tls_pinned_leaf_sha256": null,
+  "connect_to_host": null,
+  "poll_interval_seconds": 30,
+  "max_file_mib": 64
+}
