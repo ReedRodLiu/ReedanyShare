@@ -32,10 +32,17 @@ public:
 
     [[nodiscard]] const VersionedBridgeConfig& config() const noexcept;
 
-    [[nodiscard]] VersionCatalog FetchCatalog() const;
+    [[nodiscard]] VersionCatalog FetchCatalog(std::string* raw_payload = nullptr) const;
     [[nodiscard]] std::vector<std::uint8_t> FetchVerifiedBytes(
         const VersionCatalogEntry& entry,
         const std::filesystem::path& temp_directory) const;
+    [[nodiscard]] std::vector<std::uint8_t> FetchVerifiedRecord(
+        const std::string& record_id,
+        const std::filesystem::path& temp_directory) const;
+    [[nodiscard]] VersionCatalogEntry PublishFile(
+        const std::wstring& relative_path,
+        const std::filesystem::path& input_path,
+        const std::optional<std::string>& parent_record_id) const;
 
     [[nodiscard]] static VersionedBridgeProcessResult RunProcess(
         const std::filesystem::path& executable,

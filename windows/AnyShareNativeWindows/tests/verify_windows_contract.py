@@ -418,6 +418,7 @@ class VersionedBridgeContractTests(unittest.TestCase):
         for function_name, subcommand in (
             ("FetchCatalog", "version-list"),
             ("FetchVerifiedBytes", "version-fetch"),
+            ("PublishFile", "version-publish"),
         ):
             with self.subTest(function=function_name):
                 start = source.index(f"VersionedBridge::{function_name}(")
@@ -440,6 +441,38 @@ class VersionedBridgeContractTests(unittest.TestCase):
         self.assertIn("STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE", versioned_source)
         self.assertIn("STATUS_FILE_CORRUPT_ERROR", versioned_source)
 
+    def test_versioned_publish_scans_hydrated_files_and_skips_temp_or_online_only_entries(self):
+        source = strip_cpp_comments(SOURCE)
+        runtime_start = source.index("class VersionedProviderRuntime")
+        runtime_end = source.index("VersionedProviderRuntime* VersionedProviderRuntime::active_", runtime_start)
+        runtime = source[runtime_start:runtime_end]
+
+        scan_start = runtime.index("ScanHydratedLocalFiles()")
+        scan_end = runtime.index("UpdatePublishedPlaceholder(", scan_start)
+        scan = runtime[scan_start:scan_end]
+        self.assertIn("FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS", scan)
+        self.assertIn("IsTempSavePath(normalized)", scan)
+        self.assertLess(
+            scan.index("IsTempSavePath(normalized)"),
+            scan.index("signatures[normalized] = signature;"),
+        )
+        self.assertLess(
+            scan.index("FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS"),
+            scan.index("signatures[normalized] = signature;"),
+        )
+        self.assertIn("ReadHydratedLocalFile", runtime)
+        self.assertIn("Refusing to read an online-only placeholder", runtime)
+        self.assertIn("WaitForSingleObject(stop_event_, kPublishPollMilliseconds)", runtime)
+        self.assertIn("bridge_.PublishFile(", runtime)
+        self.assertIn("ComputeSha256Hex(local_bytes)", runtime)
+        self.assertIn("catalog_.UpsertEntry(published_entry)", runtime)
+        self.assertIn("CfConvertToPlaceholder(", runtime)
+        self.assertIn("CfUpdatePlaceholder(", runtime)
+        self.assertIn("CF_CONVERT_FLAG_MARK_IN_SYNC", runtime)
+        self.assertIn("CF_UPDATE_FLAG_MARK_IN_SYNC", runtime)
+        self.assertIn("LogPublishFailure(stage, relative_path, error.what())", runtime)
+        self.assertIn("std::flush", runtime)
+
     def test_bridge_runtime_has_no_network_or_credential_path(self):
         forbidden = [
             r"https?://",
@@ -456,6 +489,118 @@ class VersionedBridgeContractTests(unittest.TestCase):
         for pattern in forbidden:
             with self.subTest(pattern=pattern):
                 self.assertIsNone(re.search(pattern, VERSIONED_BRIDGE_SOURCE, re.IGNORECASE))
+
+
+    def test_versioned_safe_release_protects_unsynced_files(self):
+        source = strip_cpp_comments(SOURCE)
+        start = source.index("bool RunPinStateMonitorPaths")
+        end = source.index("bool RunPinStateMonitor(", start)
+        monitor = source[start:end]
+        self.assertIn("std::function<bool(const std::wstring&)>", monitor)
+        self.assertIn("can_dehydrate", monitor)
+        self.assertIn("Skipped dehydration (unsynced/protected):", monitor)
+        self.assertLess(
+            monitor.index("can_dehydrate"),
+            monitor.index("CfDehydratePlaceholder"),
+        )
+
+        runtime_start = source.index("class VersionedProviderRuntime")
+        runtime_end = source.index(
+            "VersionedProviderRuntime* VersionedProviderRuntime::active_",
+            runtime_start,
+        )
+        runtime = source[runtime_start:runtime_end]
+        self.assertIn("unsynced_paths_", runtime)
+        self.assertIn("std::set<std::wstring>", runtime)
+        self.assertIn("CanDehydrate", runtime)
+        self.assertIn("catalog_mutex_", runtime)
+
+    def test_versioned_runtime_supports_offline_cache_reconcile_and_retry(self):
+        self.assertIn("LoadCatalogCache(cache_path)", SOURCE)
+        self.assertIn("SaveCatalogCacheAtomic(cache_path, catalog_payload", SOURCE)
+        self.assertIn("LoadUnsyncedPaths(ResolveVersionedUnsyncedStatePath", SOURCE)
+        self.assertIn("PersistUnsyncedPaths", SOURCE)
+        self.assertIn("IsRetryableVersionedFetchFailure(first_error.what(), 0)", SOURCE)
+        self.assertIn("failed_signatures_.clear()", SOURCE)
+        self.assertIn("NtStatusForVersionedFailure(error.what())", SOURCE)
+
+    def test_versioned_single_placeholder_mismatch_is_isolated(self):
+        self.assertIn("ClassifyExistingVersionedPlaceholder(", SOURCE)
+        self.assertIn("ExistingPlaceholderAction::IsolateIdentityMismatch", SOURCE)
+        start = SOURCE.index("void CreateVersionedPlaceholders()")
+        end = SOURCE.index("\n    void ", start)
+        body = SOURCE[start:end]
+        self.assertIn("catch (const std::exception& error)", body)
+        self.assertIn("LogPublishFailure(L\"placeholder\", placeholder.relative_path", body)
+        self.assertIn("unsynced_paths_.insert(placeholder.relative_path)", body)
+        self.assertIn("PersistUnsyncedPaths();", body)
+
+    def test_versioned_free_up_space_acknowledges_dehydration_without_losing_identity(self):
+        self.assertIn("CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE", SOURCE)
+        start = SOURCE.index("void AcknowledgeDehydration(")
+        end = SOURCE.index("\n    void FetchData(", start)
+        handler = SOURCE[start:end]
+        self.assertIn("CF_OPERATION_TYPE_ACK_DEHYDRATE", handler)
+        self.assertIn("CF_OPERATION_ACK_DEHYDRATE_FLAG_NONE", handler)
+        self.assertIn("AckDehydrate.FileIdentity =", handler)
+        self.assertIn("callback_info->FileIdentityLength", handler)
+        self.assertIn("STATUS_CLOUD_FILE_DEHYDRATION_DISALLOWED", handler)
+        self.assertIn("DecideDehydrationAcknowledgement(", handler)
+
+    def test_versioned_runtime_refreshes_catalog_every_30_seconds(self):
+        source = (ROOT / "src" / "versioned_resilience.cpp").read_text(encoding="utf-8")
+        header = (ROOT / "src" / "versioned_resilience.h").read_text(encoding="utf-8")
+        provider = SOURCE
+        self.assertIn("kVersionedCatalogRefreshInterval{30000}", header)
+        self.assertIn("IsCatalogRefreshDue", source)
+        self.assertIn("RunVersionedCatalogRefreshMonitor", provider)
+        self.assertIn("refresh_thread_", provider)
+        self.assertIn("RefreshCatalogFromRemote", provider)
+        self.assertIn("kPublishPollMilliseconds", provider)
+        self.assertIn("IsCatalogRefreshDue(now, last_attempt)", provider)
+
+    def test_versioned_conflicts_are_materialized_and_presented_locally(self):
+        source = strip_cpp_comments(SOURCE)
+        resilience = (ROOT / "src" / "versioned_resilience.cpp").read_text(encoding="utf-8")
+        header = (ROOT / "src" / "versioned_resilience.h").read_text(encoding="utf-8")
+
+        self.assertIn("BuildVersionedConflictNoticeText", header)
+        self.assertIn("BuildVersionedConflictNoticeText", resilience)
+        self.assertIn("检测到 AnyShare 同步冲突", resilience)
+        self.assertIn(".anyshare-sync-conflicts", resilience)
+        self.assertIn("ConflictCopyRelativePath(relative_path, record_id)", resilience)
+
+        runtime_start = source.index("class VersionedProviderRuntime")
+        runtime_end = source.index(
+            "VersionedProviderRuntime* VersionedProviderRuntime::active_",
+            runtime_start,
+        )
+        runtime = source[runtime_start:runtime_end]
+        self.assertIn("MaterializeVersionedConflicts();", runtime)
+        self.assertIn("bridge_.FetchVerifiedRecord(head_id, fetch_temp)", runtime)
+        self.assertIn("BuildVersionedConflictNoticeText(", runtime)
+        self.assertIn("WriteConflictFileAtomic(copy_full, verified)", runtime)
+        self.assertIn("WriteConflictFileAtomic(notice_full, desired_notice)", runtime)
+        self.assertIn("SaveVersionedConflictStateAtomic(", runtime)
+        self.assertIn("LoadVersionedConflictState(state_path)", runtime)
+        self.assertIn("retained_reserved_paths", runtime)
+        self.assertIn("IsReservedConflictPath(*it)", runtime)
+
+        scan_start = runtime.index("ScanHydratedLocalFiles()")
+        scan_end = runtime.index("UpdatePublishedPlaceholder(", scan_start)
+        scan = runtime[scan_start:scan_end]
+        self.assertIn("IsReservedConflictPath(normalized)", scan)
+
+        dehydrate_start = runtime.index("CanDehydrate(")
+        dehydrate_end = runtime.index("AcknowledgeDehydration(", dehydrate_start)
+        self.assertIn("IsReservedConflictPath", runtime[dehydrate_start:dehydrate_end])
+
+        materialize_start = runtime.index("void MaterializeVersionedConflicts()")
+        materialize_end = runtime.index("void RefreshCatalogFromRemote()", materialize_start)
+        materialize = runtime[materialize_start:materialize_end]
+        self.assertNotIn("gsn://", materialize)
+        self.assertNotIn("docid", materialize.lower())
+        self.assertIn("anyshare-windows-conflicts-v2", resilience)
 
 
 if __name__ == "__main__":

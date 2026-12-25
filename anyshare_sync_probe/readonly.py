@@ -140,9 +140,6 @@ class ReadOnlyAuditLog:
 class ReadOnlyRequestPolicy:
     """Allow only the fixed read operations used by the Phase 2 probe."""
 
-    # Endpoint categories deliberately differ from concrete URL/path values.
-    # The latter never enter the audit record and cannot be selected by a
-    # caller through the public façade.
     _ALLOWED_CALLS = frozenset(
         {
             ("directory_list", "POST", "directory_list"),
@@ -499,12 +496,6 @@ class AnyShareReadOnlyAdapter:
 
     @staticmethod
     def _read_content(response: ReadOnlyResponse, *, max_bytes: Optional[int]) -> bytes:
-        """Read signed content without materializing more than ``max_bytes + 1``.
-
-        The unbounded form preserves the historical direct-adapter contract.
-        Collection callers always provide a limit, which requires a streaming
-        reader so that a response body cannot be loaded before the limit check.
-        """
         if max_bytes is None:
             try:
                 content = getattr(response, "content", None)
@@ -655,7 +646,6 @@ class AnyShareReadOnlyAdapter:
 
 
 class _AuditedResponse:
-    """Response proxy carrying the finalizer for exactly this HTTP response."""
 
     def __init__(self, response: ReadOnlyResponse, finish: Callable[[str], None]) -> None:
         self.__response = response
@@ -669,7 +659,6 @@ class _AuditedResponse:
 
 
 class _AnyShareWebClientRequester:
-    """Private bridge that reuses the Phase 1 client's authenticated session."""
 
     def __init__(self, client: AnyShareWebClient, audit_log: ReadOnlyAuditLog) -> None:
         self.__client = client
@@ -704,9 +693,6 @@ class _AnyShareWebClientRequester:
         headers: Optional[Mapping[str, str]] = None,
         allow_redirects: Optional[bool] = None,
     ) -> ReadOnlyResponse:
-        # The client has one mutable audit hook shared by all its adapters.
-        # Serialize only the physical request/authentication section while
-        # carrying the response's own finalizer out of the critical section.
         with self.__client._readonly_audit_lock:
             previous_hook = self.__client._readonly_audit_hook
             self.__client._readonly_audit_hook = self.__audit_log

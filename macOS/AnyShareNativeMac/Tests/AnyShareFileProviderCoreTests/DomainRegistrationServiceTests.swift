@@ -38,9 +38,34 @@ final class DomainRegistrationServiceTests: XCTestCase {
     XCTAssertEqual(outcome, .alreadyRegistered)
     XCTAssertTrue(client.addedDomains.isEmpty)
   }
+
+  func testRemoveDomainWhenPresent() {
+    let domain = NativeFileProviderConfiguration.syntheticTest.makeDomain()
+    let client = RecordingDomainClient(domains: [domain])
+    let service = DomainRegistrationService(
+      configuration: .syntheticTest,
+      client: client
+    )
+    var outcome: DomainRemovalOutcome?
+    service.removeDomain { outcome = $0 }
+    XCTAssertEqual(outcome, .removed)
+    XCTAssertEqual(client.removedDomains.count, 1)
+  }
+
+  func testEnsureUnregisteredWhenAbsent() {
+    let client = RecordingDomainClient(domains: [])
+    let service = DomainRegistrationService(
+      configuration: .syntheticTest,
+      client: client
+    )
+    var outcome: DomainUnregistrationOutcome?
+    service.ensureUnregistered { outcome = $0 }
+    XCTAssertEqual(outcome, .alreadyUnregistered)
+    XCTAssertTrue(client.removedDomains.isEmpty)
+  }
 }
 
-private final class RecordingDomainClient: FileProviderDomainClient {
+final class RecordingDomainClient: FileProviderDomainClient {
   private let domains: [NSFileProviderDomain]
   private(set) var addedDomains: [NSFileProviderDomain] = []
 
@@ -57,6 +82,16 @@ private final class RecordingDomainClient: FileProviderDomainClient {
     completion: @escaping ((any Error)?) -> Void
   ) {
     addedDomains.append(domain)
+    completion(nil)
+  }
+
+  private(set) var removedDomains: [NSFileProviderDomain] = []
+
+  func removeDomain(
+    _ domain: NSFileProviderDomain,
+    completion: @escaping ((any Error)?) -> Void
+  ) {
+    removedDomains.append(domain)
     completion(nil)
   }
 }

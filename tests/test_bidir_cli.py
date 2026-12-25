@@ -299,9 +299,13 @@ class BidirCliTests(unittest.TestCase):
                 clients.append(client)
                 return client
 
-            def sync_once(config_path: Path) -> dict[str, int]:
+            def sync_once(config_path: Path, state_path: Path) -> dict[str, int]:
                 output = StringIO()
-                with redirect_stdout(output), redirect_stderr(StringIO()):
+                with (
+                    patch.object(cli, "default_state_path", return_value=state_path),
+                    redirect_stdout(output),
+                    redirect_stderr(StringIO()),
+                ):
                     self.assertEqual(
                         cli.main(
                             [
@@ -324,13 +328,46 @@ class BidirCliTests(unittest.TestCase):
                 patch.object(cli, "_make_client", side_effect=make_client),
                 patch.dict(os.environ, {"AS_BIDIR_PASSWORD": "synthetic-password"}),
             ):
-                first_a = sync_once(config_a)
-                first_b = sync_once(config_b)
-                second_a = sync_once(config_a)
+                first_a = sync_once(config_a, root / "state-a.sqlite3")
+                first_b = sync_once(config_b, root / "state-b.sqlite3")
+                second_a = sync_once(config_a, root / "state-a.sqlite3")
 
-            self.assertEqual(first_a, {"published": 1, "downloaded": 0, "unchanged": 0})
-            self.assertEqual(first_b, {"published": 1, "downloaded": 1, "unchanged": 0})
-            self.assertEqual(second_a, {"published": 0, "downloaded": 1, "unchanged": 1})
+            self.assertEqual(
+                first_a,
+                {
+                    "published": 1,
+                    "downloaded": 0,
+                    "unchanged": 0,
+                    "reconciled": 0,
+                    "conflicts": 0,
+                    "failed": 0,
+                    "pending": 0,
+                },
+            )
+            self.assertEqual(
+                first_b,
+                {
+                    "published": 1,
+                    "downloaded": 1,
+                    "unchanged": 0,
+                    "reconciled": 0,
+                    "conflicts": 0,
+                    "failed": 0,
+                    "pending": 0,
+                },
+            )
+            self.assertEqual(
+                second_a,
+                {
+                    "published": 0,
+                    "downloaded": 1,
+                    "unchanged": 1,
+                    "reconciled": 0,
+                    "conflicts": 0,
+                    "failed": 0,
+                    "pending": 0,
+                },
+            )
             self.assertEqual((local_b / "photos" / "日落.jpg").read_bytes(), b"from client A")
             self.assertEqual((local_a / "client-b.txt").read_bytes(), b"from client B")
             self.assertEqual(len(clients), 3)
@@ -359,7 +396,10 @@ class BidirCliTests(unittest.TestCase):
             )
             (publisher_root / "logical.txt").write_bytes(b"published logical file")
             args = SimpleNamespace(safe_auth_diagnostics=False)
-            with patch.object(cli, "_make_client", return_value=client):
+            with (
+                patch.object(cli, "_make_client", return_value=client),
+                patch.object(cli, "default_state_path", return_value=root / "versioned.sqlite3"),
+            ):
                 cli._run_cycle(versioned, args, password="synthetic-password")
             files_before = dict(remote.files)
 

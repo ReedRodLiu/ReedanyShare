@@ -29,6 +29,8 @@ public final class VersionedLoopbackCatalog: CatalogProviding {
   private let lock = NSLock()
   private var pendingDirs: [String: FixtureItem] = [:]
   private var pendingTempFiles: [String: (item: FixtureItem, data: Data)] = [:]
+  private var protectedPaths: [String: String] = [:]
+  private var lastErrorStage: [String: String] = [:]
 
   public init(
     baseURL: URL = VersionedLoopbackCatalog.defaultBaseURL,
@@ -63,16 +65,75 @@ public final class VersionedLoopbackCatalog: CatalogProviding {
     return false
   }
 
+  public func canSafelyEvict(identifier: String) -> Bool {
+    if identifier.hasPrefix("versioned.temp.") {
+      return false
+    }
+    lock.lock()
+    defer { lock.unlock() }
+    return protectedPaths.isEmpty || !protectedPaths.keys.contains(identifier)
+  }
+
+  public func isProtectedFromRelease(relativePath: String) -> Bool {
+    if Self.isTempSavePath(relativePath) {
+      return true
+    }
+    lock.lock()
+    defer { lock.unlock() }
+    return protectedPaths.values.contains(relativePath)
+  }
+
+  public func diagnosticStates() -> [String: String] {
+    lock.lock()
+    defer { lock.unlock() }
+    var states: [String: String] = [:]
+    for (_, entry) in pendingTempFiles {
+      states[entry.item.path] = "pending-temp"
+    }
+    for (key, rel) in protectedPaths {
+      states[rel] = lastErrorStage[key] ?? "pending-reconcile"
+    }
+    return states
+  }
+
+  public func markPendingPublish(identifier: String, relativePath: String, stage: String) {
+    lock.lock()
+    protectedPaths[identifier] = relativePath
+    lastErrorStage[identifier] = stage
+    lock.unlock()
+  }
+
+  public func clearPendingPublish(identifier: String) {
+    lock.lock()
+    protectedPaths.removeValue(forKey: identifier)
+    lastErrorStage.removeValue(forKey: identifier)
+    lock.unlock()
+  }
+
   public func catalogRevision() -> String {
-    guard let data = try? requestData(method: "GET", path: "catalog", errorType: .catalogUnavailable) else {
+    guard let snapshot = try? catalogSnapshot() else {
       return "unavailable"
     }
-    return SHA256.hash(data: data).prefix(8).map { String(format: "%02x", $0) }.joined()
+    return snapshot.revision
+  }
+
+  /// Returns the catalog items and their content revision from one loopback HTTP request.
+  /// File Provider invokes `enumerateItems`/`enumerateChanges` and `currentSyncAnchor` within
+  /// a short XPC deadline; sharing one snapshot avoids multiplying helper catalog latency.
+  public func catalogSnapshot() throws -> (catalog: VersionedCatalog, revision: String) {
+    let data = try requestData(method: "GET", path: "catalog", errorType: .catalogUnavailable)
+    let catalog = try versionedCatalog(from: data)
+    let revision = SHA256.hash(data: data).prefix(8).map { String(format: "%02x", $0) }.joined()
+    return (catalog, revision)
   }
 
   private func loadCatalog() throws -> VersionedCatalog {
     let data = try requestData(method: "GET", path: "catalog", errorType: .catalogUnavailable)
-    return try VersionedCatalog(snapshotData: data) { [weak self] entry in
+    return try versionedCatalog(from: data)
+  }
+
+  private func versionedCatalog(from data: Data) throws -> VersionedCatalog {
+    try VersionedCatalog(snapshotData: data) { [weak self] entry in
       guard let self else {
         throw VersionedLoopbackError.remoteUnavailable
       }
@@ -251,12 +312,23 @@ public final class VersionedLoopbackCatalog: CatalogProviding {
 
     let catalog = try loadCatalog()
     let existingHead = headEntry(forRelativePath: relativePath, in: catalog)
-    let entry = try publish(
-      relativePath: relativePath,
-      data: data,
-      parentRecordID: existingHead?.recordID
-    )
-    return fixtureItem(from: entry, parentIdentifier: parentIdentifier)
+    let pendingKey = "pending:\(relativePath)"
+    markPendingPublish(identifier: pendingKey, relativePath: relativePath, stage: "pending-upload")
+    do {
+      let entry = try publish(
+        relativePath: relativePath,
+        data: data,
+        parentRecordID: existingHead?.recordID
+      )
+      clearPendingPublish(identifier: pendingKey)
+      return fixtureItem(from: entry, parentIdentifier: parentIdentifier)
+    } catch VersionedLoopbackError.conflict {
+      markPendingPublish(identifier: pendingKey, relativePath: relativePath, stage: "conflict")
+      throw VersionedLoopbackError.conflict
+    } catch {
+      markPendingPublish(identifier: pendingKey, relativePath: relativePath, stage: "pending-reconcile")
+      throw error
+    }
   }
 
   public func modifyItem(
@@ -314,12 +386,22 @@ public final class VersionedLoopbackCatalog: CatalogProviding {
       return current
     }
     let currentEntry = try catalog.entry(for: identifier)
-    let entry = try publish(
-      relativePath: currentEntry.relativePath,
-      data: newContents,
-      parentRecordID: currentEntry.recordID
-    )
-    return fixtureItem(from: entry, parentIdentifier: current.parentIdentifier)
+    markPendingPublish(identifier: identifier, relativePath: currentEntry.relativePath, stage: "pending-upload")
+    do {
+      let entry = try publish(
+        relativePath: currentEntry.relativePath,
+        data: newContents,
+        parentRecordID: currentEntry.recordID
+      )
+      clearPendingPublish(identifier: identifier)
+      return fixtureItem(from: entry, parentIdentifier: current.parentIdentifier)
+    } catch VersionedLoopbackError.conflict {
+      markPendingPublish(identifier: identifier, relativePath: currentEntry.relativePath, stage: "conflict")
+      throw VersionedLoopbackError.conflict
+    } catch {
+      markPendingPublish(identifier: identifier, relativePath: currentEntry.relativePath, stage: "pending-reconcile")
+      throw error
+    }
   }
 
   public func deleteTempItem(identifier: String) -> Bool {

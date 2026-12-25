@@ -53,7 +53,138 @@ std::vector<wchar_t> BuildVersionedEnvironmentBlock() {
 }
 
 std::wstring Utf8ToWideLocal(const std::string& input) {
-    return std::wstring(input.begin(), input.end());
+    if (input.empty()) {
+        return {};
+    }
+    const int required = MultiByteToWideChar(
+        CP_UTF8,
+        MB_ERR_INVALID_CHARS,
+        input.data(),
+        static_cast<int>(input.size()),
+        nullptr,
+        0);
+    if (required <= 0) {
+        throw std::invalid_argument("could not convert UTF-8 path to wide");
+    }
+    std::wstring result(static_cast<std::size_t>(required), L'\0');
+    const int written = MultiByteToWideChar(
+        CP_UTF8,
+        MB_ERR_INVALID_CHARS,
+        input.data(),
+        static_cast<int>(input.size()),
+        result.data(),
+        required);
+    if (written != required) {
+        throw std::invalid_argument("could not convert UTF-8 path to wide");
+    }
+    return result;
+}
+
+std::string WideToUtf8Local(const std::wstring& input) {
+    if (input.empty()) {
+        return {};
+    }
+    const int required = WideCharToMultiByte(
+        CP_UTF8,
+        WC_ERR_INVALID_CHARS,
+        input.data(),
+        static_cast<int>(input.size()),
+        nullptr,
+        0,
+        nullptr,
+        nullptr);
+    if (required <= 0) {
+        throw std::invalid_argument("could not convert wide path to UTF-8");
+    }
+    std::string result(static_cast<std::size_t>(required), '\0');
+    const int written = WideCharToMultiByte(
+        CP_UTF8,
+        WC_ERR_INVALID_CHARS,
+        input.data(),
+        static_cast<int>(input.size()),
+        result.data(),
+        required,
+        nullptr,
+        nullptr);
+    if (written != required) {
+        throw std::invalid_argument("could not convert wide path to UTF-8");
+    }
+    return result;
+}
+
+std::string ExtractFetchJsonString(std::string_view json, std::string_view key) {
+    const std::string quoted = "\"" + std::string(key) + "\"";
+    const std::size_t key_position = json.find(quoted);
+    if (key_position == std::string_view::npos) {
+        throw std::runtime_error("version-fetch output is missing a field");
+    }
+    std::size_t cursor = json.find(':', key_position + quoted.size());
+    if (cursor == std::string_view::npos) {
+        throw std::runtime_error("version-fetch output field has no value");
+    }
+    ++cursor;
+    while (cursor < json.size() &&
+           (json[cursor] == ' ' || json[cursor] == '\t' ||
+            json[cursor] == '\r' || json[cursor] == '\n')) {
+        ++cursor;
+    }
+    if (cursor >= json.size() || json[cursor] != '"') {
+        throw std::runtime_error("version-fetch output field is not a string");
+    }
+    ++cursor;
+    std::string value;
+    while (cursor < json.size()) {
+        const char ch = json[cursor++];
+        if (ch == '"') {
+            return value;
+        }
+        if (ch == '\\') {
+            if (cursor >= json.size()) {
+                throw std::runtime_error("version-fetch output has a truncated escape");
+            }
+            const char escaped = json[cursor++];
+            if (escaped == '"' || escaped == '\\' || escaped == '/') {
+                value.push_back(escaped);
+            } else if (escaped == 'n') {
+                value.push_back('\n');
+            } else if (escaped == 'r') {
+                value.push_back('\r');
+            } else if (escaped == 't') {
+                value.push_back('\t');
+            } else {
+                throw std::runtime_error("version-fetch output has an unsupported escape");
+            }
+        } else {
+            value.push_back(ch);
+        }
+    }
+    throw std::runtime_error("version-fetch output string is unterminated");
+}
+
+std::uint64_t ExtractFetchJsonSize(std::string_view json) {
+    const std::size_t key_position = json.find("\"size\"");
+    if (key_position == std::string_view::npos) {
+        throw std::runtime_error("version-fetch output is missing its size");
+    }
+    std::size_t cursor = json.find(':', key_position);
+    if (cursor == std::string_view::npos) {
+        throw std::runtime_error("version-fetch output size has no value");
+    }
+    ++cursor;
+    while (cursor < json.size() &&
+           (json[cursor] == ' ' || json[cursor] == '\t' ||
+            json[cursor] == '\r' || json[cursor] == '\n')) {
+        ++cursor;
+    }
+    if (cursor >= json.size() || json[cursor] < '0' || json[cursor] > '9') {
+        throw std::runtime_error("version-fetch output size is not a number");
+    }
+    std::uint64_t value = 0;
+    while (cursor < json.size() && json[cursor] >= '0' && json[cursor] <= '9') {
+        value = value * 10 + static_cast<std::uint64_t>(json[cursor] - '0');
+        ++cursor;
+    }
+    return value;
 }
 
 }  // namespace
@@ -252,7 +383,7 @@ std::vector<std::uint8_t> VersionedBridge::ReadFile(const std::filesystem::path&
     return bytes;
 }
 
-VersionCatalog VersionedBridge::FetchCatalog() const {
+VersionCatalog VersionedBridge::FetchCatalog(std::string* raw_payload) const {
     std::vector<std::wstring> arguments = {L"-m", L"anyshare_bidir_sync"};
     if (!config_.config_path.empty()) {
         arguments.push_back(L"--config");
@@ -281,6 +412,9 @@ VersionCatalog VersionedBridge::FetchCatalog() const {
         throw std::runtime_error(message);
     }
 
+    if (raw_payload != nullptr) {
+        *raw_payload = process.stdout_utf8;
+    }
     return VersionCatalog::Parse(process.stdout_utf8);
 }
 
@@ -357,6 +491,150 @@ std::vector<std::uint8_t> VersionedBridge::FetchVerifiedBytes(
         cleanup();
         throw;
     }
+}
+
+std::vector<std::uint8_t> VersionedBridge::FetchVerifiedRecord(
+    const std::string& record_id,
+    const std::filesystem::path& temp_directory) const {
+    if (record_id.size() != 64 ||
+        !std::all_of(record_id.begin(), record_id.end(), [](const char ch) {
+            return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') ||
+                   (ch >= 'A' && ch <= 'F');
+        })) {
+        throw std::runtime_error("version-fetch record id is not a 64-hex digest");
+    }
+    std::error_code create_error;
+    std::filesystem::create_directories(temp_directory, create_error);
+    if (create_error) {
+        throw std::runtime_error("Could not create version fetch temp directory");
+    }
+
+    static std::atomic<std::uint64_t> record_temp_sequence{0};
+    const auto sequence_value = ++record_temp_sequence;
+    const std::filesystem::path temp_file =
+        temp_directory / (L"anyshare-record-fetch-" +
+                          std::to_wstring(GetCurrentProcessId()) + L"-" +
+                          std::to_wstring(sequence_value) + L"-" +
+                          std::wstring(record_id.begin(), record_id.end()) + L".bin");
+
+    auto cleanup = [&temp_file]() {
+        std::error_code ignored;
+        std::filesystem::remove(temp_file, ignored);
+    };
+
+    try {
+        std::vector<std::wstring> arguments = {
+            L"-m",
+            L"anyshare_bidir_sync",
+        };
+        if (!config_.config_path.empty()) {
+            arguments.push_back(L"--config");
+            arguments.push_back(config_.config_path.wstring());
+        }
+        arguments.push_back(L"version-fetch");
+        arguments.push_back(L"--record-id");
+        arguments.push_back(std::wstring(record_id.begin(), record_id.end()));
+        arguments.push_back(L"--output");
+        arguments.push_back(temp_file.wstring());
+        if (!config_.local_version_root.empty()) {
+            arguments.push_back(L"--local-version-root");
+            arguments.push_back(config_.local_version_root.wstring());
+        }
+
+        const VersionedBridgeProcessResult process = RunProcess(
+            config_.python_executable,
+            arguments,
+            config_.working_directory,
+            config_.timeout);
+        if (process.timed_out) {
+            cleanup();
+            throw std::runtime_error("version-fetch timed out");
+        }
+        if (process.exit_code != 0) {
+            cleanup();
+            std::string message = "version-fetch failed with exit code " +
+                                  std::to_string(process.exit_code);
+            if (!process.stderr_utf8.empty()) {
+                message += ": " + process.stderr_utf8;
+            }
+            throw std::runtime_error(message);
+        }
+        if (!std::filesystem::exists(temp_file)) {
+            cleanup();
+            throw std::runtime_error("version-fetch did not create its output file");
+        }
+        const std::vector<std::uint8_t> bytes = ReadFile(temp_file);
+        cleanup();
+
+        const std::string fetched_record_id =
+            ExtractFetchJsonString(process.stdout_utf8, "record_id");
+        if (fetched_record_id != record_id) {
+            throw std::runtime_error("version-fetch returned a different record id");
+        }
+        const std::string expected_sha256 =
+            ExtractFetchJsonString(process.stdout_utf8, "sha256");
+        const std::uint64_t expected_size =
+            ExtractFetchJsonSize(process.stdout_utf8);
+        if (bytes.size() != expected_size) {
+            throw std::runtime_error("version-fetch record size mismatch");
+        }
+        if (ComputeSha256Hex(bytes) != expected_sha256) {
+            throw std::runtime_error("version-fetch record integrity mismatch");
+        }
+        return bytes;
+    } catch (...) {
+        cleanup();
+        throw;
+    }
+}
+
+VersionCatalogEntry VersionedBridge::PublishFile(
+    const std::wstring& relative_path,
+    const std::filesystem::path& input_path,
+    const std::optional<std::string>& parent_record_id) const {
+    const std::string relative_path_utf8 = WideToUtf8Local(relative_path);
+    std::vector<std::wstring> arguments = {L"-m", L"anyshare_bidir_sync"};
+    if (!config_.config_path.empty()) {
+        arguments.push_back(L"--config");
+        arguments.push_back(config_.config_path.wstring());
+    }
+    arguments.push_back(L"version-publish");
+    arguments.push_back(L"--relative-path");
+    arguments.push_back(Utf8ToWideLocal(relative_path_utf8));
+    arguments.push_back(L"--input");
+    arguments.push_back(input_path.wstring());
+    if (parent_record_id.has_value()) {
+        arguments.push_back(L"--parent-record-id");
+        arguments.push_back(
+            Utf8ToWideLocal(*parent_record_id));
+    }
+    if (!config_.local_version_root.empty()) {
+        arguments.push_back(L"--local-version-root");
+        arguments.push_back(config_.local_version_root.wstring());
+    }
+
+    const VersionedBridgeProcessResult process = RunProcess(
+        config_.python_executable,
+        arguments,
+        config_.working_directory,
+        config_.timeout);
+    if (process.timed_out) {
+        throw std::runtime_error("version-publish timed out");
+    }
+    if (process.exit_code != 0) {
+        std::string message = "version-publish failed with exit code " +
+                              std::to_string(process.exit_code);
+        if (!process.stderr_utf8.empty()) {
+            message += ": " + process.stderr_utf8;
+        }
+        throw std::runtime_error(message);
+    }
+
+    VersionCatalogEntry entry = ParsePublishedVersionRecord(process.stdout_utf8);
+    if (entry.relative_path != relative_path) {
+        throw std::runtime_error("version-publish returned a different relative path");
+    }
+    return entry;
 }
 
 }  // namespace anyshare::native_windows

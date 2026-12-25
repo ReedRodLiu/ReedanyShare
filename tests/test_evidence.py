@@ -1,6 +1,9 @@
 import unittest
+from unittest import mock
 
-from anyshare_sync_probe.evidence import (
+from audit_tools import evidence
+from anyshare_sync_probe import physical_audit
+from audit_tools.evidence import (
     EvidenceValidationError,
     evaluate_recovery_event,
     summarize_normal_rtt,
@@ -425,6 +428,79 @@ class RecoveryEvidenceTestCase(unittest.TestCase):
                 event_start=100.0,
                 external_recovery=100.0,
                 recovery_time=100.0,
+                pending_at_deadline=0,
+            )
+
+
+def _raw_record(**overrides):
+    record = {
+        "attempt_id": "attempt-1",
+        "network_sent": True,
+        "endpoint_category": "auth.login",
+        "operation": "auth.login",
+        "method": "GET",
+        "side_effecting": False,
+        "result": "protocol_error",
+        "status_code": 302,
+        "error_kind": "protocol_error",
+        "T_u_start": 0.0,
+        "T_u_deadline": 600.0,
+    }
+    record.update(overrides)
+    return record
+
+
+class EvidenceClassificationTrustBoundaryTestCase(unittest.TestCase):
+    def test_successful_http_status_with_protocol_failure_is_zero_budget(self):
+        summary = evidence.summarize_request_records(
+            [_raw_record()], declared_d_u=1, controlled_events=[]
+        )
+        self.assertEqual(summary["request_class_counts"]["other_zero"], 1)
+        self.assertEqual(summary["request_class_counts"]["success"], 0)
+
+    def test_contract_status_body_read_failure_is_importable_zero_budget(self):
+        summary = evidence.summarize_request_records(
+            [
+                _raw_record(
+                    attempt_id="attempt-body",
+                    endpoint_category="directory_list",
+                    operation="directory_list",
+                    method="POST",
+                    result="error",
+                    status_code=200,
+                    error_kind="body_read",
+                )
+            ],
+            declared_d_u=1,
+            controlled_events=[],
+        )
+        self.assertEqual(summary["request_class_counts"]["other_zero"], 1)
+
+    def test_identifier_grammar_rejects_double_dot_and_sensitive_tokens(self):
+        for value in ("a..b", "https:opaque", "Bearer:opaque", "Cookie:opaque", "gns:opaque"):
+            with self.subTest(value=value):
+                with self.assertRaises(EvidenceValidationError):
+                    evidence.summarize_request_records(
+                        [_raw_record(attempt_id=value)], declared_d_u=1, controlled_events=[]
+                    )
+
+    def test_evidence_uses_the_sink_identifier_helper_and_detects_replacement(self):
+        with mock.patch.object(physical_audit, "_safe_identifier", lambda value, name: value):
+            with self.assertRaises(EvidenceValidationError):
+                evidence.summarize_request_records(
+                    [_raw_record()], declared_d_u=1, controlled_events=[]
+                )
+
+
+class EvidenceValidationNormalizationTestCase(unittest.TestCase):
+    def test_evidence_validation_normalizes_malformed_inputs_to_evidence_error(self):
+        with self.assertRaises(EvidenceValidationError):
+            summarize_request_records([{"attempt_id": "x", "T_u_start": 10.0, "deadline": 610.0}])
+        with self.assertRaises(EvidenceValidationError):
+            evaluate_recovery_event(
+                event_start=10**309,
+                external_recovery=10**309,
+                recovery_time=10**309,
                 pending_at_deadline=0,
             )
 

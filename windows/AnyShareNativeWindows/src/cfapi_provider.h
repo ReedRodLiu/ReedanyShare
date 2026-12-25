@@ -31,5 +31,9 @@ int UnregisterSyntheticProvider();
 int RunVersionedProvider(
     const VersionedBridgeConfig& config,
     const std::filesystem::path& sync_root);
+int UnregisterVersionedProvider(
+    const VersionedBridgeConfig& config,
+    const std::filesystem::path& sync_root,
+    bool preflight_only);
 
 }  // namespace anyshare::native_windows

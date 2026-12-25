@@ -64,9 +64,15 @@ struct VersionCatalogNode {
     [[nodiscard]] std::wstring decode_identity() const;
 };
 
+[[nodiscard]] bool IsTempSavePath(const std::wstring& relative_path);
+[[nodiscard]] VersionCatalogEntry ParsePublishedVersionRecord(std::string_view json_utf8);
+[[nodiscard]] std::string ComputeSha256Hex(const std::vector<std::uint8_t>& bytes);
+
 class VersionCatalog {
 public:
     [[nodiscard]] static VersionCatalog Parse(std::string_view json_utf8);
+
+    void UpsertEntry(const VersionCatalogEntry& entry);
 
     [[nodiscard]] const std::vector<VersionCatalogNode>& nodes() const noexcept;
     [[nodiscard]] std::vector<VersionCatalogNode> ChildrenOf(
@@ -94,6 +100,9 @@ private:
     std::vector<VersionCatalogConflict> conflicts_;
 };
 
+[[nodiscard]] std::wstring BuildVersionedFileIdentityText(
+    const std::string& record_id,
+    const std::wstring& relative_path);
 [[nodiscard]] NTSTATUS NtStatusForVersionedFailure(VersionedBridgeErrorKind kind);
 [[nodiscard]] NTSTATUS NtStatusForVersionedFailure(std::string_view message);
 

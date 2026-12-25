@@ -261,9 +261,6 @@ def make_service(args: argparse.Namespace) -> ProbeService:
             repo_root=required["repo_root"],
             runtime_config=config,
         )
-        # The service owns the explicit live-probe lifecycle and holds the
-        # exact client used by the transport.  No callable/provider seam is
-        # accepted: the gate can open only from a real AnyShare response set.
         client.set_manifest_gate(binding.gate)
 
         evidence_kwargs = {
@@ -340,8 +337,6 @@ def handle_run(args: argparse.Namespace) -> int:
             ack_wait_timeout=args.ack_wait_timeout,
             retry_pending_after=args.retry_pending_after,
         )
-        # Only a normally completed evidence run may request the live end
-        # probe.  Early returns and exceptions leave the gate blocked.
         if completed and getattr(args, "evidence_mode", False):
             finisher = getattr(service, "finish_evidence", None)
             if not callable(finisher):
@@ -351,8 +346,6 @@ def handle_run(args: argparse.Namespace) -> int:
     except Exception as exc:
         run_error = exc
     finally:
-        # A summary is observational only.  It must never finish the gate or
-        # turn an early/exceptional run into an end_pass result.
         if service is not None:
             try:
                 result = service.summary()
@@ -379,7 +372,6 @@ def handle_run(args: argparse.Namespace) -> int:
         result = {"run_status": "fail_closed", "phase2_evidence_eligible": False}
     result["ack_wait_completed"] = completed
     result["retry_experiment_enabled"] = args.retry_pending_after is not None
-    # No local or caller-supplied matrix is allowed to open the current CLI.
     result["ticket08_eligible"] = False
     result["phase2_evidence_eligible"] = False
     result["phase2_matrix_status"] = "blocked"
@@ -428,8 +420,6 @@ def handle_external_only(args: argparse.Namespace) -> int:
     service = make_service(args)
     result = run_external_only(service, _external_config(args), resume=args.resume)
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    # Reaching the peer-recovery boundary is a successful handoff, not Phase 2
-    # eligibility.  A fully converged run remains blocked until matrix review.
     return 0 if result.get("stage_status") == "awaiting_internal_peer_recovery" else 2
 
 
@@ -485,13 +475,11 @@ def require_ready(service: ProbeService) -> None:
 
 
 def _evidence_pass(result: dict) -> bool:
-    """Return false until an independent complete matrix is implemented."""
     del result
     return False
 
 
 def _load_approved_fingerprint(value: object) -> object:
-    """Read a fingerprint literal or a controlled one-line approval file."""
     if isinstance(value, str) and len(value) == 64:
         return value
     try:
@@ -509,7 +497,6 @@ def _load_approved_fingerprint(value: object) -> object:
 
 
 def _load_json_mapping(value: object) -> dict:
-    """Load a controlled local JSON mapping without accepting arbitrary code."""
     try:
         path = Path(value).expanduser().resolve()
         if not path.is_file():

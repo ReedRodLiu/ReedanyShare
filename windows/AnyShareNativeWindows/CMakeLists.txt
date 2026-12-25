@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-add_library(anyshare_native_windows_core STATIC src/synthetic_catalog.cpp src/versioned_catalog.cpp src/versioned_bridge.cpp)
+add_library(anyshare_native_windows_core STATIC src/synthetic_catalog.cpp src/versioned_catalog.cpp src/versioned_bridge.cpp src/versioned_resilience.cpp)
 target_include_directories(anyshare_native_windows_core PUBLIC src)
 target_compile_features(anyshare_native_windows_core PUBLIC cxx_std_17)
 
@@ -43,6 +43,8 @@ if(WIN32)
         endif()
         list(GET CPPWINRT_INCLUDE_ROOTS -1 CPPWINRT_INCLUDE_DIR)
     endif()
+
+    target_link_libraries(anyshare_native_windows_core PUBLIC cldapi)
 
     add_executable(AnyShareNativeWindows src/main.cpp src/cfapi_provider.cpp)
     target_include_directories(AnyShareNativeWindows PRIVATE "${CPPWINRT_INCLUDE_DIR}")

@@ -25,7 +25,7 @@ import time
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, Mapping, Optional
+from typing import Callable, Dict, Mapping, Optional, Tuple
 
 from . import quota as _quota
 
@@ -116,7 +116,6 @@ def _safe_id(value: object, name: str) -> str:
 
 
 def _safe_generation(value: object, name: str = "clock_generation") -> str:
-    """Validate the opaque, non-secret StateDB clock generation identifier."""
 
     if (
         not isinstance(value, str)
@@ -250,7 +249,6 @@ def _windows_boot_id() -> str:
     # The Windows ABI is GUID at offset 0, FIRMWARE_TYPE at offset 16, four
     # bytes of natural alignment padding, and ULONG64 BootFlags at offset 24.
     # Refuse to parse if ctypes is running with a layout that cannot represent
-    # this fixed native structure safely.
     expected_size = 32
     if (
         ctypes.sizeof(_SystemBootEnvironmentInformation) != expected_size
@@ -316,7 +314,6 @@ def _linux_boot_id() -> str:
 
 
 def _os_boot_id() -> str:
-    """Read a verifiable OS boot identity; never synthesize one per process."""
 
     system = platform.system()
     if system == "Darwin":
@@ -345,11 +342,8 @@ def _validate_boot_id(value: object, name: str = "boot_id") -> str:
 
 
 def _service_boot_id(service: object) -> str:
-    """Resolve the service's OS boot identity, failing closed if absent."""
 
     if _is_concrete_probe_service(service):
-        # ProbeService must use the host kernel source.  Do not accept a
-        # caller-installed instance attribute as an evidence identity.
         return _validate_boot_id(_os_boot_id())
     for name in ("boot_id", "boot_session_id", "os_boot_id", "boot_identity"):
         try:
@@ -367,7 +361,6 @@ def _service_boot_id(service: object) -> str:
 
 
 def _runner_boot_id(service: object) -> str:
-    """Return the verifiable OS boot identity used by runner continuity."""
 
     return _service_boot_id(service)
 
@@ -388,10 +381,6 @@ class ExternalOnlyRunConfig:
     ack_wait_timeout_seconds: float = REQUEST_DEADLINE_SECONDS
     run_root_fingerprint: Optional[str] = None
     quota_budget_bytes: Optional[int] = None
-    # An explicit value is useful for operators that carry the StateDB
-    # generation between CLI invocations.  When omitted on resume, the
-    # runner adopts the generation already persisted in the same checked
-    # StateDB; it never silently starts a new runner timeline.
     clock_generation: Optional[str] = None
 
     def __post_init__(self) -> None:
@@ -413,8 +402,6 @@ class ExternalOnlyRunConfig:
             self.logical_probe_count, int
         ) or self.logical_probe_count < MIN_LOGICAL_PROBES:
             raise ExternalOnlyRunError("logical_probe_count must be at least 100")
-        # The window is a half-open send window: a probe whose scheduled start
-        # is exactly at the end boundary would be a post-window send.
         if duration <= (self.logical_probe_count - 1) * interval:
             raise ExternalOnlyRunError("duration does not contain the requested probe schedule")
         if (
@@ -497,7 +484,6 @@ def _service_db(service: object) -> Path:
 
 
 def _assert_state_db_integrity(service: object, *, required: bool = False) -> None:
-    """Require a complete SQLite integrity result before trusting old state."""
 
     db_path = _service_db(service)
     if not db_path.exists():
@@ -509,14 +495,8 @@ def _assert_state_db_integrity(service: object, *, required: bool = False) -> No
     try:
         with closing(sqlite3.connect(str(db_path), timeout=30.0)) as conn, conn:
             rows = conn.execute("PRAGMA integrity_check").fetchall()
-    # The integrity probe itself is part of the trust boundary.  Do not let a
-    # replacement connector, malformed connection wrapper, or another
-    # non-SQLite failure escape as an ordinary runner error after which the
-    # caller might continue.  Every abnormal result must remain a blocked
-    # external-only run.
     except Exception as exc:
         raise ExternalOnlyRunError("external-only StateDB integrity_check failed") from exc
-    # Do not accept a healthy prefix, a warning, or any multi-row diagnostic.
     if rows != [("ok",)]:
         raise ExternalOnlyRunError(
             "external-only StateDB integrity_check was not exactly ok"
@@ -536,11 +516,7 @@ def _read_state_meta_value(service: object, key: str) -> Optional[str]:
 
 
 def _coerce_wall_seconds(value: object) -> float:
-    """Normalize a service or process wall-clock sample to finite epoch seconds."""
 
-    # ProbeService exposes epoch seconds, while small deterministic doubles
-    # sometimes return a datetime from their wall_now seam.  Both are safe to
-    # normalize here; rounded UTC strings are intentionally not accepted.
     if hasattr(value, "timestamp") and callable(getattr(value, "timestamp", None)):
         try:
             value = value.timestamp()
@@ -562,7 +538,6 @@ def _coerce_wall_seconds(value: object) -> float:
 
 
 def _wall_seconds() -> float:
-    """Read a finite UTC wall-clock sample for the continuity marker."""
 
     try:
         value = time.time()
@@ -574,12 +549,8 @@ def _wall_seconds() -> float:
 
 
 def _service_wall_seconds(service: object) -> float:
-    """Read the wall sample owned by the service when one is available."""
 
     if _is_concrete_probe_service(service):
-        # The real service's wall source is a class-bound capability too.  A
-        # caller-installed instance method must not become the continuity
-        # source used to adopt an old runner generation.
         from .service import ProbeService
 
         try:
@@ -613,7 +584,6 @@ def _service_wall_seconds(service: object) -> float:
 def _continuity_sample(
     service: object, *, monotonic_seconds: Optional[float] = None
 ) -> Dict[str, object]:
-    """Sample and validate one runner wall-minus-monotonic origin."""
 
     monotonic = (
         _service_now(service)
@@ -634,7 +604,6 @@ def _continuity_sample(
 
 
 def _decode_continuity_marker(value: object) -> Dict[str, object]:
-    """Decode the exact persisted marker shape without accepting extensions."""
 
     if not isinstance(value, str):
         raise ExternalOnlyRunError("external-only continuity marker is invalid")
@@ -676,7 +645,6 @@ def _decode_continuity_marker(value: object) -> Dict[str, object]:
 
 
 def _read_runner_continuity(service: object) -> Optional[Dict[str, object]]:
-    """Read the runner-owned continuity marker from the checked StateDB."""
 
     _assert_state_db_integrity(service, required=True)
     try:
@@ -727,14 +695,6 @@ def _read_runner_continuity(service: object) -> Optional[Dict[str, object]]:
 def _preflight_runner_state(
     service: object, *, resume: bool
 ) -> Optional[Dict[str, object]]:
-    """Validate existing runner state before resolving any remote capability.
-
-    A StateDB left by an older runner, or a partially-created runner DB with
-    no continuity marker, must not reach root fingerprint resolution or a
-    layout/preflight operation.  A genuinely new run may still start from a
-    service-created StateDB that has no external-run tables yet; the marker is
-    written when the first runner row is committed.
-    """
 
     db_path = _service_db(service)
     if not db_path.exists():
@@ -773,8 +733,6 @@ def _preflight_runner_state(
                 "external-only StateDB is missing its continuity marker"
             )
     elif not has_runner_state:
-        # A marker without the runner tables can only be an interrupted or
-        # stale external-run bootstrap.  Do not reinterpret it as a new run.
         raise ExternalOnlyRunError(
             "external-only StateDB continuity marker has no runner state"
         )
@@ -784,13 +742,9 @@ def _preflight_runner_state(
 def _persist_runner_continuity(
     service: object, *, monotonic_seconds: Optional[float] = None
 ) -> Dict[str, object]:
-    """Persist one latest runner continuity sample atomically."""
 
     marker = _continuity_sample(service, monotonic_seconds=monotonic_seconds)
     encoded = json.dumps(marker, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
-    # Never move the runner's durable clock anchor backwards.  This matters
-    # when an explicit recovery event is recorded after the active stage has
-    # already persisted a later observation.
     previous = _read_runner_continuity(service)
     if previous is not None:
         if float(marker["monotonic_seconds"]) < float(previous["monotonic_seconds"]):
@@ -857,7 +811,6 @@ def _persist_runner_continuity(
 def _assert_runner_continuity(
     service: object, row: Optional[Mapping[str, object]] = None
 ) -> Optional[Dict[str, object]]:
-    """Reject an unproven reboot/reset before adopting a runner generation."""
 
     marker = _read_runner_continuity(service)
     if marker is None:
@@ -935,9 +888,6 @@ def _assert_runner_continuity(
             raise ExternalOnlyRunError(
                 "strict external-only StateDB run is missing its clock origin"
             )
-        # These are timestamps that have already occurred.  A recovery
-        # deadline is intentionally excluded because it may still be in the
-        # future when a legitimate CLI resume starts.
         past_time_keys = (
             "stage_start_monotonic",
             "boundary_monotonic",
@@ -1004,7 +954,6 @@ def _assert_runner_clock_generation(
     *,
     adopt_persisted: bool = False,
 ) -> Optional[str]:
-    """Bind the runner timeline to the exact StateDB/service generation."""
 
     expected = row.get("clock_generation")
     if expected is None:
@@ -1018,16 +967,9 @@ def _assert_runner_clock_generation(
         raise ExternalOnlyRunError(
             "run config clock_generation does not match the persisted runner generation"
         )
-    # A generation string is only an opaque label.  Before a new service
-    # instance is allowed to adopt it, prove that the persisted monotonic
-    # timeline belongs to the same boot/session and has not been reset.
     _assert_runner_continuity(service, row)
     current = _service_clock_generation(service)
     if current != expected and adopt_persisted:
-        # ProbeService creates a fresh UUID by default.  Resume is still the
-        # same StateDB generation only after the continuity marker above has
-        # passed.  This changes an opaque label, never the runner timestamps,
-        # and never creates a new wall/monotonic anchor.
         if _is_concrete_probe_service(service):
             service.clock_generation = expected
             current = _service_clock_generation(service)
@@ -1055,11 +997,6 @@ def _utc_now(service: object) -> str:
 def _init_run_table(service: object) -> None:
     db_path = _service_db(service)
     try:
-        # A fresh CLI run is allowed to create its independent StateDB, while
-        # resume callers have already passed ``required=True`` integrity and
-        # existence checks before reaching this helper.  Create only the
-        # missing local parent here so a first run does not fail merely because
-        # its requested state directory has not been created yet.
         if not db_path.exists():
             db_path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(str(db_path), timeout=30.0)) as conn, conn:
@@ -1120,10 +1057,6 @@ def _init_run_table(service: object) -> None:
                 )
                 """
             )
-            # Concrete ProbeService StateDBs already own this table.  Keeping
-            # the tiny declaration here also makes the runner's generation
-            # binding explicit for controlled service doubles without
-            # changing the service schema contract.
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS state_meta (
@@ -1158,9 +1091,6 @@ def _init_run_table(service: object) -> None:
 
 
 def _read_run(service: object, config: ExternalOnlyRunConfig) -> Optional[Dict[str, object]]:
-    # This check intentionally precedes table creation and any runner-state
-    # read.  A corrupt old StateDB must not be made to look recoverable by an
-    # additive migration.
     _assert_state_db_integrity(service)
     _init_run_table(service)
     try:
@@ -1196,7 +1126,6 @@ def _read_recovery_event(
 
 
 def _late_ack_fact_key(fact: Mapping[str, object]) -> str:
-    """Derive a stable, non-sensitive identity for one late ACK fact."""
 
     for field_name in ("ack_id", "message_id", "logical_message_id"):
         value = fact.get(field_name)
@@ -1223,19 +1152,10 @@ def _late_ack_fact_key(fact: Mapping[str, object]) -> str:
 def _persist_late_ack_fact(
     service: object, config: ExternalOnlyRunConfig, fact: Mapping[str, object]
 ) -> int:
-    """Persist one late ACK before any later recovery decision.
-
-    The unique fact key makes retries or re-observation idempotent while the
-    runner-owned count is updated in the same transaction.  Only a digest is
-    retained here; the service's safe audit records retain the structural fact.
-    """
 
     if not isinstance(fact, Mapping) or fact.get("late") is not True:
         raise ExternalOnlyRunError("late ACK fact is invalid")
     fact_key = _late_ack_fact_key(fact)
-    # Recovery has already passed the read-only StateDB integrity and runner
-    # state gates.  Do not initialize a missing/partial database here: a
-    # late-ACK fact is evidence attached to an existing run only.
     _assert_state_db_integrity(service, required=True)
     try:
         with closing(sqlite3.connect(str(_service_db(service)), timeout=30.0)) as conn, conn:
@@ -1284,11 +1204,6 @@ def _persist_late_ack_fact(
 
 
 def _service_root_fingerprint(service: object) -> Optional[str]:
-    # A real ProbeService owns the production root capability.  Resolve the
-    # public class member directly after rejecting any instance-level
-    # replacement; calling an instance helper (especially the historical
-    # private transport seam) would let a monkeypatch turn a false approved
-    # value into the root binding before the first /dir/create.
     if _is_concrete_probe_service(service):
         from .service import ProbeService
 
@@ -1317,9 +1232,6 @@ def _service_root_fingerprint(service: object) -> Optional[str]:
         if not callable(method):
             method = getattr(service, "remote_root_fingerprint", None)
         if not callable(method):
-            # Ordinary/local test doubles retain their historical attribute
-            # seam.  Strict production evidence uses the concrete branch
-            # above and cannot be routed through this fallback.
             method = getattr(service, "_transport_run_root_fingerprint", None)
         if not callable(method):
             value = getattr(service, "_run_root_fingerprint", None)
@@ -1382,10 +1294,6 @@ def _insert_run(service: object, config: ExternalOnlyRunConfig, now: float) -> D
             raise ExternalOnlyRunError(
                 "external-only StateDB clock_generation could not be persisted"
             ) from exc
-    # The runner's own timeline marker is separate from the service's opaque
-    # generation label.  Persist it before exposing the newly inserted run to
-    # a later CLI invocation, and retain the first synchronized sample in the
-    # runner row as an auditable clock-origin fact.
     continuity = _persist_runner_continuity(service, monotonic_seconds=now)
     record = {
         "run_id": config.run_id, "scenario_id": config.scenario_id, "node_id": config.node_id,
@@ -1500,7 +1408,6 @@ def _assert_root_identity(
 def _assert_run_record(
     row: Mapping[str, object], config: ExternalOnlyRunConfig
 ) -> None:
-    """Validate persisted scheduler state before using it as a clock/input."""
 
     _assert_identity(row, config)
     phase = row.get("phase")
@@ -1633,7 +1540,6 @@ def _assert_external_recovery_event(
     service: object,
     config: ExternalOnlyRunConfig,
 ) -> Dict[str, object]:
-    """Validate the durable explicit recovery event and its runner binding."""
 
     if event is None:
         raise ExternalOnlyRunError(
@@ -1793,10 +1699,6 @@ def record_external_recovery_event(
                 "phase2_evidence_eligible": False,
             }
         raise ExternalOnlyRunError("external recovery event already exists with different binding")
-    # ``recovery_monotonic`` may be an explicitly supplied historical event
-    # time.  It is not a new continuity sample: sampling wall time now
-    # against that old value would manufacture an origin jump equal to the
-    # elapsed time since recovery.  Persist the current sample instead.
     _persist_runner_continuity(service, monotonic_seconds=now)
     event = {
         "run_id": config.run_id,
@@ -1866,10 +1768,6 @@ def record_external_recovery_event(
 
 
 def _fail_run(service: object, config: ExternalOnlyRunConfig, reason: str) -> None:
-    # A failed resume/recovery must never turn a missing StateDB into a new
-    # empty runner database or fail-closed marker.  Probe the path and the
-    # existing runner table read-only before calling any helper that can
-    # initialize schema or write state.
     try:
         db_path = _service_db(service)
         if db_path.is_symlink() or not db_path.exists() or not db_path.is_file():
@@ -1901,9 +1799,6 @@ def prepare_external_only_run(
     if not isinstance(config, ExternalOnlyRunConfig):
         raise ExternalOnlyRunError("config must be ExternalOnlyRunConfig")
     _validate_service_identity(service, config)
-    # Check any old database and its continuity marker before reading runner
-    # state or asking the service to resolve a root/layout capability.  Resume
-    # is never allowed to create an empty DB.
     _preflight_runner_state(service, resume=resume)
     existing_row = _read_run(service, config)
     if existing_row is not None:
@@ -1916,20 +1811,11 @@ def prepare_external_only_run(
             raise ExternalOnlyRunError("external-only run already exists; use resume")
     else:
         _assert_new_run_clock_generation(service, config)
-    # Resolve the OS boot identity before root binding or any local/remote
-    # layout preparation.  A missing/invalid identity must never reach a
-    # remote preflight, even for a brand-new run with no continuity marker.
     _service_boot_id(service)
     if _strict_external_scheduler(service) and config.run_root_fingerprint is None:
-        # This is the manually checked evidence binding.  It is intentionally
-        # required before any remote preflight/write call; a computed service
-        # hash alone is not an operator approval record.
         raise ExternalOnlyRunError(
             "strict external-only runs require an approved run-root fingerprint"
         )
-    # Resolve the non-secret remote-root binding before the first remote
-    # operation.  A strict evidence run must never create its protocol layout
-    # and only then discover that the root identity is unavailable or wrong.
     root_fingerprint = _service_root_fingerprint(service)
     if _strict_external_scheduler(service) and root_fingerprint is None:
         raise ExternalOnlyRunError(
@@ -1987,7 +1873,6 @@ def prepare_external_only_run(
 
 
 def _strict_external_scheduler(service: object) -> bool:
-    """Identify the concrete service path that must enforce wall boundaries."""
 
     try:
         from .service import ProbeService
@@ -2079,8 +1964,6 @@ def _append_quota_sample(
     config: ExternalOnlyRunConfig,
     sample: Mapping[str, object],
 ) -> Dict[str, object]:
-    # Import the canonical single-sample validator through quota.py.  This is
-    # intentionally not a caller-provided request classification seam.
     normalized = _quota._quota_sample(sample, len(_read_quota_samples(service, config.run_id)))
     samples = _read_quota_samples(service, config.run_id)
     if samples:
@@ -2182,7 +2065,6 @@ def _capture_external_boundary(
     sent: int,
     boundary: float,
 ) -> Dict[str, object]:
-    """Freeze the exact pending logical set before exposing the handoff."""
 
     freezer = getattr(service, "freeze_external_pending", None)
     if not callable(freezer):
@@ -2245,9 +2127,6 @@ def _capture_external_boundary(
     return {
         "boundary_monotonic": boundary,
         "frozen_pending": frozen,
-        # No recovery window exists until the operator records the explicit
-        # external-recovery event.  Keep this key for metadata compatibility,
-        # but do not expose a boundary-derived deadline as if it were fixed.
         "recovery_observation_deadline": None,
     }
 
@@ -2255,7 +2134,6 @@ def _capture_external_boundary(
 def _validate_recovery_state(
     service: object, config: ExternalOnlyRunConfig
 ) -> Tuple[Dict[str, object], Dict[str, object]]:
-    """Validate event/generation/integrity before any recovery I/O."""
 
     _validate_service_identity(service, config)
     _preflight_runner_state(service, resume=True)
@@ -2381,9 +2259,6 @@ def _run_active_stage(
                 if durable_after > config.logical_probe_count:
                     raise ExternalOnlyRunError("durable logical probe progress exceeds the run plan")
                 sent = durable_after
-            # The strict path keeps the configured schedule anchored to the
-            # original monotonic start; a missed tick fails closed instead of
-            # silently shifting the run or sending a catch-up burst.
             next_probe = (
                 next_probe + config.probe_interval_seconds
                 if strict
@@ -2399,11 +2274,6 @@ def _run_active_stage(
         if strict and previous_now is not None and now - previous_now > MAX_PROBE_INTERVAL_SECONDS:
             raise ExternalOnlyRunError("external-only scheduler missed a monotonic tick")
         previous_now = now
-        # Sample before the next possible scheduler tick would push the
-        # interval past the 15-minute evidence limit.  Strict scheduling
-        # bounds one tick by MAX_PROBE_INTERVAL_SECONDS, so a 600-second
-        # trigger leaves at most a 900-second persisted gap even when the
-        # configured probe cadence is 240 seconds.
         if (
             last_quota_sample is not None
             and now - last_quota_sample >= periodic_sample_threshold
@@ -2444,9 +2314,6 @@ def _run_active_stage(
                 "external_recovery_boundary_monotonic": boundary,
                 **quota_info,
             }
-        # Keep the latest runner origin alongside the durable schedule.  A
-        # later CLI resume then compares against the most recent observation,
-        # not merely the start of an already long-running stage.
         _persist_runner_continuity(service, monotonic_seconds=now)
         remaining = max(0.01, min(config.poll_interval_seconds, max(end - now, 0.01)))
         sleep_fn(remaining)
@@ -2522,9 +2389,6 @@ def recover_external_only(
     ):
         raise ExternalOnlyRunError("max_iterations must be a positive integer")
     try:
-        # This preflight is intentionally before prepare_resume(): a missing
-        # or mismatched explicit event must not even trigger the read-only
-        # remote layout request, let alone process_once/pending recovery.
         preflight_row, recovery_event = _validate_recovery_state(service, config)
         prepare_external_only_run(service, config, resume=True)
         row = _read_run(service, config)
@@ -2561,9 +2425,6 @@ def recover_external_only(
                 raise ValueError
         except (TypeError, ValueError, OverflowError) as exc:
             raise ExternalOnlyRunError("external-only recovery boundary is invalid") from exc
-        # T_external_recovery is a separately persisted operator event.  The
-        # first successful same-root dir/list request below is T_recovery and
-        # can never move this deadline.
         external_recovery = float(recovery_event["T_external_recovery"])
         observation_deadline = external_recovery + REQUEST_DEADLINE_SECONDS
         if external_recovery < stage_boundary:
@@ -2640,9 +2501,6 @@ def recover_external_only(
             for fact in facts_tuple:
                 if not isinstance(fact, Mapping):
                     raise ExternalOnlyRunError("service returned an invalid ACK fact")
-                # Persist this observation before validating any subsequent
-                # fields: a malformed/duplicate fact must not erase a late
-                # ACK already seen by the recovery loop.
                 if fact.get("late") is True:
                     late_ack_count = _persist_late_ack_fact(service, config, fact)
                 if fact.get("duplicate") is True:
@@ -2670,16 +2528,10 @@ def recover_external_only(
                         valid_facts.append((_service_now(service), fact))
             _persist_runner_continuity(service, monotonic_seconds=after_request)
             if strict:
-                # A strict concrete service must never use ``acks_seen`` as an
-                # authorization signal.  A fact is accepted only after normal
-                # ACK parsing and physical object confirmation.
                 if valid_facts:
                     valid_facts.sort(key=lambda item: item[0])
                     recovery_time = valid_facts[0][0]
             else:
-                # Preserve the historical fixture seam, but only when there
-                # is no service-owned frozen ACK capability.  Production
-                # ProbeService instances always take the strict branch.
                 if not callable(observer):
                     acks_seen = (
                         observation.get("acks_seen")

@@ -35,9 +35,6 @@ UNICODE_NORMALIZATION = "NFC"
 CANONICAL_ENCODING = "UTF-8"
 FINGERPRINT_ALGORITHM = "SHA-256"
 
-# Evidence manifests describe one literal API route per endpoint contract.  A
-# broad "upload" or "directory" bucket is not sufficient: a response shape
-# change on ``dir/create`` must not be hidden by a ``dir/list`` contract.
 REQUIRED_ENDPOINTS = frozenset(
     {
         "auth_login",
@@ -63,9 +60,6 @@ REQUIRED_ENDPOINTS = frozenset(
     }
 )
 
-# The seven-bucket shape was used by the first local manifest slice.  It is
-# accepted only for non-evidence compatibility with those old unit fixtures;
-# evidence binding always requires ``REQUIRED_ENDPOINTS`` above.
 LEGACY_ENDPOINTS = frozenset(
     {
         "auth",
@@ -111,9 +105,6 @@ _TYPE_NAMES = frozenset(
 )
 _DESCRIPTOR_KEYS = frozenset({"type", "items", "fields", "required", "additional_fields"})
 
-# These names are prohibited as manifest data.  Field names inside the two
-# type maps are structural API names and are checked by the type-map validator
-# instead of being treated as literal data.
 _SENSITIVE_KEYS = frozenset(
     {
         "token",
@@ -166,10 +157,6 @@ _MEDIA_TYPE_RE = re.compile(
 # maps cannot carry URLs, whitespace, or dynamic values.
 _FIELD_NAME_RE = re.compile(r"[_A-Za-z][A-Za-z0-9_.-]*\Z")
 
-# Endpoint paths are contract identifiers, not caller-controlled URL input.
-# Keep this allowlist deliberately small and category-specific.  The first
-# entries are the paths observed by the web deployment; the short aliases are
-# retained for existing local contract fixtures only.
 APPROVED_ENDPOINT_PATHS = {
     "auth_login": frozenset(
         {
@@ -210,8 +197,6 @@ APPROVED_ENDPOINT_PATHS = {
     "osend": frozenset({"/api/efast/v1/file/osendupload"}),
     "osdownload": frozenset({"/api/efast/v1/file/osdownload", "/api/probe/download"}),
     "signed_download": frozenset({"<opaque-signed-storage-path>", "/api/probe/signed"}),
-    # Legacy category paths are retained only for ordinary (non-evidence)
-    # fixtures.  They are never accepted by evidence binding.
     "auth": frozenset(
         {
             "/anyshare/oauth2/login",
@@ -239,9 +224,6 @@ APPROVED_ENDPOINT_PATHS = {
     "probe_download": frozenset({"/api/efast/v1/file/osdownload", "/api/probe/download"}),
     "signed_request": frozenset({"/api/probe/signed", "/api/efast/v1/file/osbeginupload", "/api/efast/v1/file/osdownload"}),
 }
-# Method is part of the route contract, not merely a syntactic HTTP token.
-# Keeping this table beside the path allowlist prevents an approved manifest
-# from silently binding a read route to a write verb (or vice versa).
 APPROVED_ENDPOINT_METHODS = {
     "auth_login": "GET",
     "auth_authorize": "GET",
@@ -265,15 +247,9 @@ APPROVED_ENDPOINT_METHODS = {
     "signed_download": "GET",
 }
 
-# These aliases are retained for integrations that used the old route maps.
-# They are captured together with the canonical declarations below; replacing
-# either spelling must never establish a second route trust root.
 _APPROVED_ENDPOINT_PATHS_CANONICAL = APPROVED_ENDPOINT_PATHS
 _APPROVED_ENDPOINT_METHODS_CANONICAL = APPROVED_ENDPOINT_METHODS
 
-# Legacy endpoint names are only a parsing compatibility layer.  They are
-# deliberately defined beside the concrete route declarations so the route
-# resolver can capture and integrity-check them before any manifest is read.
 _LEGACY_TO_ROUTE_ENDPOINT = {
     "auth": "auth_login",
     "token_refresh": "refresh",
@@ -307,25 +283,11 @@ _ROUTE_TO_LEGACY_ENDPOINT = {
 _LEGACY_TO_ROUTE_ENDPOINT_CANONICAL = _LEGACY_TO_ROUTE_ENDPOINT
 _ROUTE_TO_LEGACY_ENDPOINT_CANONICAL = _ROUTE_TO_LEGACY_ENDPOINT
 
-# This is the single route-to-contract binding used at the audit boundary.
-# ``endpoint_category`` is the client operation label; the other fields are
-# fixed contract identifiers and must never be inferred from a live URL or a
-# caller-provided observation.  Signed storage paths are intentionally
-# represented by the one opaque literal marker because their concrete URL is
-# a dynamic response value.
-#
-# A tuple of NamedTuple records is used instead of a mutable dictionary.  The
-# validator below still runs before every derived lookup, because a module
-# consumer can replace this module-level binding with a malformed object at
-# runtime (for example through an unsafe integration or a test fixture).
 class RouteBinding(NamedTuple):
     endpoint_category: str
     contract_category: str
     method: str
     path_template: str
-    # The route source owns the exact terminal HTTP status contract.  Keep a
-    # default for old four-field inspection fixtures; every canonical binding
-    # below supplies the immutable tuple explicitly.
     allowed_statuses: Tuple[int, ...] = (200,)
 
 
@@ -359,20 +321,9 @@ ROUTE_CONTRACT_BINDINGS: Tuple[RouteBinding, ...] = tuple(
     RouteBinding(*item) for item in _EXPECTED_ROUTE_BINDING_ORDER
 )
 
-# Keep the route source and its import-time digest outside the mutable module
-# namespace used by integrations and tests.  The public tuple is intentionally
-# still exported for read-only inspection, but every runtime resolver compares
-# it with these captured values before deriving a contract map.  Defaults on
-# the integrity helper below are important: replacing both a private-looking
-# canonical name and the public tuple must not create a new trust root.
 _ROUTE_CONTRACT_BINDINGS_CANONICAL = ROUTE_CONTRACT_BINDINGS
 _EXPECTED_ROUTE_BINDING_ORDER_CANONICAL = tuple(_EXPECTED_ROUTE_BINDING_ORDER)
 
-# These dictionaries are populated after the route helper/validator
-# definitions below.  The route capability factory is intentionally created
-# before those definitions so its closures are available to all later
-# callers; keeping the registries as identity-checked cells lets it validate
-# every helper alias once module initialization has completed.
 _MANIFEST_ROUTE_ENTRY_REFS: Dict[str, object] = {}
 _MANIFEST_ROUTE_VALIDATOR_REFS: Dict[str, object] = {}
 _MANIFEST_ROUTE_ENTRY_REFS_DIGEST: Optional[str] = None
@@ -382,7 +333,6 @@ _MANIFEST_ROUTE_VALIDATOR_REFS_DIGEST: Optional[str] = None
 def _manifest_callable_registry_snapshot(
     registry: Mapping[str, object],
 ) -> Tuple[Tuple[str, object, object], ...]:
-    """Freeze exact helper and code-object identities for a registry."""
 
     return tuple(
         (name, value, getattr(value, "__code__", None))
@@ -393,7 +343,6 @@ def _manifest_callable_registry_snapshot(
 def _manifest_callable_registry_digest(
     snapshot: Tuple[Tuple[str, object, object], ...],
 ) -> str:
-    """Digest a frozen registry without trusting function repr strings."""
 
     encoded = repr(
         tuple((name, id(value), id(code)) for name, value, code in snapshot)
@@ -428,22 +377,6 @@ _LOCK_REQUIREMENT_RE = re.compile(
     r"^([A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?)==([^\s\\]+)"
 )
 _LOCK_HASH_RE = re.compile(r"--hash=sha256:([0-9a-f]{64})(?=\s|$)")
-_RUNTIME_CODE_SUFFIXES = frozenset({".py", ".pyi", ".so", ".dylib", ".dll"})
-_RUNTIME_LOCK_NAMES = frozenset(
-    {
-        "requirements.txt",
-        "requirements.lock",
-        "requirements.in",
-        "constraints.txt",
-        "constraints.lock",
-        "pyproject.toml",
-        "poetry.lock",
-        "pipfile",
-        "pipfile.lock",
-        "setup.py",
-        "setup.cfg",
-    }
-)
 
 
 class ManifestValidationError(ValueError):
@@ -458,13 +391,6 @@ _SERVICE_EVIDENCE_CAPABILITY_SECRET = object()
 
 
 class _ServiceEvidenceCapability:
-    """Process-local capability issued only to :class:`ProbeService`.
-
-    The class and its constructor are intentionally private.  More
-    importantly, callers cannot manufacture a valid instance by merely
-    matching an attribute shape: validation requires the module-private secret
-    captured at construction time and the exact concrete type.
-    """
 
     __slots__ = ("_secret", "_nonce")
 
@@ -508,12 +434,6 @@ def _is_service_evidence_capability(
 
 
 def _make_manifest_service_capability():
-    """Capture the exact service-capability validator for gate ownership.
-
-    The private class/secret and both public helper spellings are checked on
-    every use.  This keeps an always-true replacement of the module-level
-    checker from authorizing a forged evidence gate.
-    """
 
     checker = _is_service_evidence_capability
     factory = _new_service_evidence_capability
@@ -579,15 +499,6 @@ class ManifestSnapshot:
 
 
 def _make_manifest_route_capabilities():
-    """Capture immutable route declarations and the original resolver set.
-
-    The module-level names are intentionally only compatibility/inspection
-    caches.  Runtime route lookup uses these closures, so changing a public
-    tuple, a canonical declaration, or an imported resolver cannot create a
-    second trust root.  A reload also naturally invalidates existing clients:
-    their captured resolver observes that the module now exposes a different
-    route set and fails closed.
-    """
 
     canonical_bindings = ROUTE_CONTRACT_BINDINGS
     canonical_order = _EXPECTED_ROUTE_BINDING_ORDER
@@ -942,7 +853,6 @@ def _manifest_route_bindings_capability(
     _resolver=route_contract_bindings,
     _guard=_assert_manifest_resolver_integrity,
 ):
-    """Call the captured route resolver after checking all helper aliases."""
 
     _guard()
     return _resolver()
@@ -1105,9 +1015,6 @@ def _reject_sensitive_fields(value: object, path: Tuple[str, ...] = ()) -> None:
     if not isinstance(value, dict):
         return
     for key, child in value.items():
-        # The keys in a field-type map are API schema names, not values.  The
-        # descriptor validator below prevents a caller from putting examples
-        # or dynamic data into those maps.
         if key in ("request_field_types", "response_field_types"):
             continue
         if _is_sensitive_key(key) and key != "path_template":
@@ -1411,12 +1318,6 @@ def validate_contract_manifest(
 ) -> Dict[str, object]:
     """Normalize and validate the complete ticket-03 contract manifest."""
 
-    # Validate the normative route source even for legacy-compatible
-    # manifests.  No caller should be able to rebuild or fingerprint a
-    # manifest while the runtime route table has been replaced, truncated, or
-    # made ambiguous.
-    # The closure-backed resolver validates the route source before the
-    # manifest is accepted.  It does not use a module-level trusted alias.
     _manifest_route_bindings_capability()
     normalized = normalize_json(manifest)
     if not isinstance(normalized, dict):
@@ -1454,39 +1355,9 @@ def validate_contract_manifest(
     return result
 
 
-def _merge_observation_field_maps(
-    current: Dict[str, object], observed: Dict[str, object], label: str
-) -> Dict[str, object]:
-    """Merge semantic field descriptors from repeated observations.
-
-    A route can be observed more than once (for example an auth failure then a
-    successful retry).  The field set is the deterministic union while a
-    type disagreement is a contract failure.  We never infer an open object:
-    ``additional_fields`` stays false in every generated endpoint.
-    """
-
-    # A repeated physical observation is not an invitation to widen the
-    # contract.  Unioning maps would hide both an extra field and a missing
-    # field on the second response.  Exact equality is required at every
-    # nested level (the recursive descriptor validator has already checked
-    # the shape of each descriptor).
-    if current != observed:
-        raise ManifestValidationError(f"{label} field descriptor changed")
-    return copy.deepcopy(current)
-
-
 def _assert_observed_fields_match_expected(
     observed: object, expected: object, label: str
 ) -> None:
-    """Require a live route's recursive descriptor to match its approval.
-
-    The live manifest is rebuilt from observations, but an observed route is
-    still required to match the approved shape.  In particular this catches
-    nested extra/missing fields and prevents an empty array from silently
-    acquiring a made-up item type.  ``manifest_from_observations`` is also a
-    public pure seam used by the service, so this check must not depend on the
-    client-side implementation that produced the observation.
-    """
 
     if not isinstance(observed, dict) or not isinstance(expected, dict):
         raise ManifestValidationError(f"{label} field descriptors are invalid")
@@ -1495,9 +1366,6 @@ def _assert_observed_fields_match_expected(
     for name, observed_descriptor in observed.items():
         expected_descriptor = expected[name]
         if isinstance(observed_descriptor, dict) and observed_descriptor.get("type") == "array":
-            # Every empty array must carry the approved item descriptor.  A
-            # bare approved ``array`` has no item schema and therefore fails
-            # closed even if the observed array happens to be empty.
             if not isinstance(expected_descriptor, dict) or expected_descriptor.get("type") != "array":
                 raise ManifestValidationError(
                     f"{label}.{name} empty/array observation has no approved item schema"
@@ -1602,16 +1470,8 @@ def manifest_from_observations(
                 "additional_fields": False,
             }
             continue
-        # A live bootstrap route is expected exactly once.  A second physical
-        # attempt (including an error followed by a retry) is not a complete
-        # immutable observation and must fail closed rather than widening the
-        # status/media/field contract.
         raise ManifestValidationError(f"live route {category} was observed more than once")
 
-    # Rebuild only from the approved static routes and the descriptors that
-    # were actually observed.  Comparing the recursive maps here catches a
-    # nested extra/missing/type drift before a caller can use the rebuilt
-    # value as a start or end gate.
     expected_endpoints = expected["endpoints"]
     for category, observed_endpoint in grouped.items():
         expected_endpoint = expected_endpoints[category]
@@ -1654,8 +1514,6 @@ def manifest_from_observations(
     rebuilt_endpoints = rebuilt["endpoints"]
     for category, endpoint in grouped.items():
         rebuilt_endpoints[category] = endpoint
-    # Validate the reconstructed value to ensure the observation descriptor is
-    # itself a complete canonical contract before it reaches a ManifestGate.
     return validate_contract_manifest(rebuilt, evidence_mode=True)
 
 
@@ -1693,8 +1551,6 @@ def contract_manifest_fingerprint(
     ).fingerprint
 
 
-# Explicit aliases make the public seam easy to discover without introducing
-# a second implementation or a permissive serialization path.
 normalize_manifest = normalize_json
 canonicalize_manifest = canonical_manifest_bytes
 fingerprint_manifest = contract_manifest_fingerprint
@@ -1702,7 +1558,6 @@ manifest_fingerprint = contract_manifest_fingerprint
 
 
 def _read_lock_bytes(resolved_lock: object) -> bytes:
-    """Read the exact resolved lock bytes from a path or accept immutable bytes."""
 
     if isinstance(resolved_lock, bytes):
         lock_bytes = resolved_lock
@@ -1757,13 +1612,6 @@ def _normalize_distribution_name(name: str) -> str:
 
 
 def _parse_resolved_lock(lock_bytes: bytes):
-    """Parse a self-contained pip-style lock and return exact package pins.
-
-    A package line must be pinned with ``==`` and carry one or more SHA-256
-    artifact hashes.  Resolver options are intentionally rejected: the lock
-    is an input to the evidence binding, not an instruction to contact an
-    arbitrary index at runtime.
-    """
 
     try:
         lock_text = lock_bytes.decode("utf-8")
@@ -1786,9 +1634,6 @@ def _parse_resolved_lock(lock_bytes: bytes):
         if not hashes:
             raise ManifestValidationError("every locked requirement needs an artifact hash")
         remainder = line_without_comment[match.end():]
-        # Only hashes and optional PEP 508 environment markers are allowed
-        # after the exact version.  Markers preserve a portable lock without
-        # introducing a runtime-selected dependency source.
         remainder_without_hashes = _LOCK_HASH_RE.sub("", remainder)
         remainder_without_hashes = remainder_without_hashes.replace("\\", " ").strip()
         if remainder_without_hashes and not remainder_without_hashes.startswith(";"):
@@ -1868,7 +1713,6 @@ def _git_command(repo_root: Path, *arguments: str) -> str:
 
 
 def _git_bytes_command(repo_root: Path, *arguments: str) -> bytes:
-    """Run a read-only Git query while preserving exact file bytes."""
 
     try:
         completed = subprocess.run(
@@ -1886,7 +1730,6 @@ def _git_bytes_command(repo_root: Path, *arguments: str) -> bytes:
 
 
 def _default_trusted_runtime_roots(repo_root: Path) -> Tuple[str, ...]:
-    """Return explicit runtime roots, including only existing lock files."""
 
     if not (repo_root / "anyshare_sync_probe").exists():
         raise ManifestValidationError("trusted runtime package is missing")
@@ -1911,7 +1754,6 @@ def _default_trusted_runtime_roots(repo_root: Path) -> Tuple[str, ...]:
 
 
 def _runtime_relative_path(root: Path, candidate: object, repo_root: Path) -> str:
-    """Validate a runtime root lexically without resolving symlinks."""
 
     if not isinstance(candidate, (str, Path)):
         raise ManifestValidationError("trusted runtime root is invalid")
@@ -1927,14 +1769,6 @@ def _runtime_relative_path(root: Path, candidate: object, repo_root: Path) -> st
 
 
 def _is_generated_cache_path(path: str) -> bool:
-    """Return whether *path* is a regular bytecode entry in an exact cache dir.
-
-    The caller separately checks that the path is under an approved runtime
-    root and that every component was ``lstat``-ed.  Keeping this predicate
-    lexical and narrow means a similarly named directory (for example
-    ``nested__pycache__``) or a source file in ``__pycache__`` never receives
-    the generated-file exemption.
-    """
 
     parts = PurePosixPath(path).parts
     return (
@@ -1945,14 +1779,12 @@ def _is_generated_cache_path(path: str) -> bool:
 
 
 def _is_generated_cache_directory(path: str) -> bool:
-    """Return whether *path* names an exact Python bytecode cache directory."""
 
     parts = PurePosixPath(path).parts
     return bool(parts) and parts[-1] == "__pycache__"
 
 
 def _generated_cache_path_kind(path: str) -> Optional[str]:
-    """Classify an exact cache path without treating its contents as trusted."""
 
     parts = PurePosixPath(path).parts
     if "__pycache__" not in parts:
@@ -1965,7 +1797,6 @@ def _generated_cache_path_kind(path: str) -> Optional[str]:
 
 
 def _assert_generated_cache_tree(root: Path, relative_root: str) -> None:
-    """Allow only regular direct ``.pyc`` files in a real cache directory."""
 
     try:
         entries = sorted(os.scandir(root), key=lambda entry: entry.name)
@@ -1986,7 +1817,6 @@ def _assert_generated_cache_tree(root: Path, relative_root: str) -> None:
 
 
 def _runtime_actual_path(repo_root: Path, relative: str) -> Path:
-    """Map a Git-relative runtime path without allowing lexical escapes."""
 
     pure = PurePosixPath(relative)
     if pure.is_absolute() or not pure.parts or any(
@@ -2006,7 +1836,6 @@ def _runtime_actual_path(repo_root: Path, relative: str) -> Path:
 
 
 def _assert_generated_cache_entry(repo_root: Path, relative: str) -> None:
-    """Verify a generated entry and its exact, real cache directory."""
 
     if not _is_generated_cache_path(relative):
         raise ManifestValidationError("trusted __pycache__ contains a non-bytecode entry")
@@ -2030,7 +1859,6 @@ def _assert_generated_cache_entry(repo_root: Path, relative: str) -> None:
 
 
 def _assert_runtime_tree(root: Path, relative_root: str) -> None:
-    """Recursively lstat a trusted root and reject links/non-regular nodes."""
 
     try:
         root_stat = os.lstat(root)
@@ -2123,10 +1951,6 @@ def _compare_runtime_files_to_head(repo_root: Path, runtime_roots: Tuple[str, ..
         if not _runtime_path_allowed(relative, roots):
             raise ManifestValidationError("trusted runtime file escaped its root")
         if _is_generated_cache_path(relative):
-            # Even ignored/tracked bytecode must be checked against the
-            # filesystem.  A filename under ``__pycache__`` is not an
-            # exemption for a symlink, FIFO, or a cache path whose parent is
-            # not a real directory.
             _assert_generated_cache_entry(repo_root, relative)
             continue
         actual_path = _runtime_actual_path(repo_root, relative)
@@ -2157,9 +1981,6 @@ def resolve_trusted_code_commit(
         raise ManifestValidationError("trusted repository root is invalid") from exc
     if stat.S_ISLNK(requested_stat.st_mode) or not stat.S_ISDIR(requested_stat.st_mode):
         raise ManifestValidationError("trusted repository root is not a real directory")
-    # The root itself was lstat'ed above, so resolving here only canonicalizes
-    # symlinked parent directories such as /tmp; a symlink supplied as the
-    # repository root has already been rejected.
     requested_root = requested.resolve()
     actual_root_text = _git_command(requested_root, "rev-parse", "--show-toplevel").strip()
     try:
@@ -2184,7 +2005,6 @@ def resolve_trusted_code_commit(
         if not raw_roots:
             raise ManifestValidationError("trusted runtime roots must not be empty")
         roots = tuple(_runtime_relative_path(requested_root, root, requested_root) for root in raw_roots)
-    # De-duplicate after lexical normalization without changing caller order.
     roots = tuple(dict.fromkeys(roots))
     for relative_root in roots:
         root = _runtime_actual_path(requested_root, relative_root)
@@ -2530,10 +2350,6 @@ def validate_endpoint_response(
     endpoint = _endpoint_from_manifest(normalized, endpoint_name)
     if isinstance(status_code, bool) or not isinstance(status_code, int):
         raise ManifestValidationError("response status is invalid")
-    # 401/403 are the one explicitly controlled auth-refresh signal.  They
-    # are admitted for the status-only preflight even when the successful
-    # route contract lists only its 2xx statuses; their bodies are never
-    # interpreted as business values.
     if status_code not in endpoint["allowed_statuses"] and not (
         not validate_body and status_code in (401, 403)
     ):
@@ -2555,10 +2371,6 @@ def validate_endpoint_response(
         raise ManifestValidationError("response media type is outside the approved set")
     if not validate_body:
         return
-    # Error statuses are contract-visible, but their bodies are intentionally
-    # not treated as business data.  A caller may pass ``None`` for a 401/403
-    # before its single refresh/reauth path; a 2xx response still requires the
-    # complete approved response shape below.
     if response is None and not 200 <= status_code < 300:
         return
     allow_missing_authrequest_headers = endpoint_name in {"osdownload", "probe_download"}
@@ -2645,19 +2457,12 @@ class ManifestGate:
                     approved_manifest, algorithm=algorithm, evidence_mode=self._evidence_mode
                 )
             except ManifestValidationError as exc:
-                # Preserve the missing/invalid approval as a gate failure at
-                # start rather than silently deriving an approved value.
                 self._approved_manifest_error = exc
         else:
             self._approved_manifest_error = None
         self._state = "new"
         self._reason: Optional[str] = None
         self._start_snapshot: Optional[ManifestSnapshot] = None
-        # The evidence service passes a private, process-local token when it
-        # starts the gate.  A plain ``started`` state is not enough to prove
-        # that the service which is about to perform a remote operation owns
-        # the lifecycle; an external caller may otherwise call ``start`` on
-        # the same gate first.
         self._owner_token: object = None
 
     @property
@@ -2756,7 +2561,6 @@ class ManifestGate:
         return snapshot
 
     def _is_owned_by(self, owner_token: object) -> bool:
-        """Return whether ``owner_token`` started this gate instance."""
 
         return self._owner_token is owner_token
 

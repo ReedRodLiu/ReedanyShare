@@ -147,6 +147,14 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 & (Join-Path $ProjectRoot "tests\package_identity_tests.ps1")
+if ($LASTEXITCODE -ne 0) {
+    throw "Package identity tests failed with exit code $LASTEXITCODE"
+}
+
+& (Join-Path $ProjectRoot "tests\uninstall_safety_tests.ps1") -BuildDirectory $BuildDirectory
+if ($LASTEXITCODE -ne 0) {
+    throw "Uninstall safety tests failed with exit code $LASTEXITCODE"
+}
 
 $Application = Join-Path $BuildDirectory "AnyShareNativeWindows.exe"
 if (-not (Test-Path -LiteralPath $Application -PathType Leaf)) {

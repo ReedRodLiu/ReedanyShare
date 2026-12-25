@@ -76,9 +76,6 @@ class SyncEngine:
         with self.state.cycle(self.local_identity, self.remote_identity) as journal:
             local_hashes = self._snapshot(self.local)
             remote_hashes = self._snapshot(self.remote)
-            # A previous process may have stopped after issuing a remote write
-            # but before committing the local baseline. Never replay an
-            # unresolved write merely because a listing shows it as absent.
             reconciled: set[str] = set()
             for path, intent in self._remote_intents.pending().items():
                 desired = intent.desired_sha256
@@ -156,7 +153,6 @@ class SyncEngine:
 
                 baseline = journal.baseline_for(path)
                 if local_hash is None and remote_hash is None:
-                    # Keep the last common state. There is no delete marker.
                     unchanged.append(path)
                     continue
 
@@ -235,12 +231,8 @@ class SyncEngine:
                     journal.set_baseline(path, remote_hash)
                     downloaded.append(path)
                 else:
-                    # Two different hashes cannot both equal one baseline;
-                    # fail closed if a corrupted journal ever makes that true.
                     raise SyncError("divergent endpoint state is inconsistent with its baseline")
 
-        # Clearing is deliberately after the primary SQLite commit. If a
-        # crash occurs between the commits, the next cycle reconciles again.
         self._remote_intents.clear_confirmed(self._confirmed_remote_writes)
         return SyncCycleResult(
             uploaded=tuple(uploaded),
@@ -297,9 +289,6 @@ class SyncEngine:
             expected_sha256=destination_hash,
         )
 
-        # Verify both ends before the SQLite baseline can advance. If a source
-        # changed while a copy was in flight, leave the old baseline in place;
-        # the next cycle will reconcile the observed result.
         self._assert_hash(source, path, source_hash)
         self._assert_hash(destination, path, source_hash)
         if destination is self.remote:

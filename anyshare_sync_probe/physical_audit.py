@@ -67,8 +67,6 @@ _SAFE_RESULTS = frozenset(
     }
 )
 _SAFE_ERROR_KINDS = frozenset(_SAFE_RESULTS | {"body_read", "invalid_status"})
-# Keep this vocabulary identical to the evidence importer.  ``completed`` is
-# an ordinary StateDB transport status, not a physical evidence terminal.
 
 _SAFE_RESULTS_CANONICAL = _SAFE_RESULTS
 _SAFE_ERROR_KINDS_CANONICAL = _SAFE_ERROR_KINDS
@@ -79,7 +77,6 @@ def _assert_safe_outcome_enums_integrity(
     _canonical_results=_SAFE_RESULTS_CANONICAL,
     _canonical_error_kinds=_SAFE_ERROR_KINDS_CANONICAL,
 ) -> None:
-    """Keep physical and imported terminal vocabularies on one immutable source."""
 
     current_results = globals().get("_SAFE_RESULTS")
     current_error_kinds = globals().get("_SAFE_ERROR_KINDS")
@@ -105,11 +102,6 @@ PHYSICAL_STATUS_CONFIRM_RESULTS = frozenset(
 )
 _TERMINAL_CONFIRMATIONS = PHYSICAL_STATUS_CONFIRM_RESULTS
 
-# A real upload can consist of a preflight, an optional direct upload, or an
-# osbegin -> signed storage upload -> osend chain.  These are the only phase
-# operation labels that may be represented by the aggregate ``probe_upload``
-# bucket.  A logical send binds the final side-effecting write stage, not an
-# arbitrary phase or a caller-provided alias.
 PROBE_UPLOAD_PHASE_OPERATIONS = frozenset(
     {"preupload", "dupload", "osbeginupload", "osendupload"}
 )
@@ -146,10 +138,6 @@ _POLLING_RESULTS = frozenset(
     }
 )
 
-# These closed vocabularies are compatibility surfaces for older fixtures.
-# Runtime producers and consumers use the factory-captured capabilities below;
-# rebinding any public alias therefore fails closed before a row can be read or
-# written.
 _PHYSICAL_STATUS_CONFIRM_RESULTS_CANONICAL = PHYSICAL_STATUS_CONFIRM_RESULTS
 _TERMINAL_CONFIRMATIONS_CANONICAL = _TERMINAL_CONFIRMATIONS
 _POLLING_RESULTS_CANONICAL = _POLLING_RESULTS
@@ -312,9 +300,6 @@ def _route_policy(
     )
 
 
-# Keep this tuple immutable.  The web client and the evidence importer both
-# call ``physical_route_policy`` rather than carrying independent route-side
-# effect maps.  URL/path/method contract details still come from manifest.py.
 _PHYSICAL_ROUTE_POLICIES_SOURCE: Tuple[PhysicalRoutePolicy, ...] = (
     _route_policy("auth.login", "auth.login", "GET", False, "auth"),
     _route_policy("auth.authorize", "auth.authorize", "GET", False, "auth"),
@@ -342,18 +327,12 @@ PHYSICAL_ROUTE_POLICIES = _PHYSICAL_ROUTE_POLICIES_SOURCE
 _PHYSICAL_ROUTE_POLICY_INDEX_SOURCE = {
     policy.endpoint_category: policy for policy in _PHYSICAL_ROUTE_POLICIES_SOURCE
 }
-# Keep the compatibility name mutable so a test or integration that tampers
-# with the old module index can be detected and rejected.  Resolution below
-# never trusts this object; it scans the immutable canonical tuple.
 _PHYSICAL_ROUTE_POLICY_INDEX = _PHYSICAL_ROUTE_POLICY_INDEX_SOURCE
 
 _PHYSICAL_ROUTE_POLICIES_CANONICAL = _PHYSICAL_ROUTE_POLICIES_SOURCE
 _PHYSICAL_ROUTE_POLICY_INDEX_CANONICAL = _PHYSICAL_ROUTE_POLICY_INDEX_SOURCE
 
 
-# These aliases are accepted only for the legacy seven-bucket raw fixtures.
-# They deliberately do not accept an arbitrary operation/method tuple: in
-# particular, ``quota + probe_upload`` cannot masquerade as a write probe.
 _LEGACY_ROUTE_OPERATIONS_SOURCE = MappingProxyType(
     {
         "auth": frozenset({"auth", "auth.login", "auth.authorize", "auth.signin", "auth.signin_submit", "auth.verifier", "auth.consent", "auth.code", "auth.callback"}),
@@ -378,11 +357,6 @@ _LEGACY_ROUTE_OPERATIONS_CANONICAL = _LEGACY_ROUTE_OPERATIONS_SOURCE
 # Concrete status tuples are owned by the immutable manifest route source.  The
 # authorization-code route accepts the observed 303 alongside legacy 302.
 # The legacy bucket spellings below are only compatibility projections; they
-# do not define a second status trust root for concrete route categories.
-# Resolve concrete statuses through the manifest's closure-backed capability,
-# rather than through its mutable compatibility alias.  Keep both the resolver
-# and its source guard captured so the physical policy cannot outlive a
-# manifest route-source replacement.
 _MANIFEST_ROUTE_BINDINGS_RESOLVER = _manifest_module.route_contract_bindings
 _MANIFEST_ROUTE_BINDINGS_GUARD = _manifest_module._assert_manifest_resolver_integrity
 _MANIFEST_ROUTE_BINDINGS_SOURCE = _MANIFEST_ROUTE_BINDINGS_RESOLVER()
@@ -450,7 +424,6 @@ _PHYSICAL_ALLOWED_STATUS_DIGEST_RESOLVER = _physical_allowed_status_digest
 
 
 def _route_policy_source_digest(value: Mapping[object, object]) -> str:
-    """Hash a route index without trusting a caller-provided serializer."""
 
     try:
         encoded = json.dumps(
@@ -468,7 +441,6 @@ def _route_policy_source_digest(value: Mapping[object, object]) -> str:
 
 
 def _legacy_route_operations_digest(value: Mapping[object, object]) -> str:
-    """Hash the legacy operation buckets in a deterministic representation."""
 
     try:
         encoded = json.dumps(
@@ -512,7 +484,6 @@ def _assert_route_policy_source_integrity(
     _canonical_legacy_digest: str = _LEGACY_ROUTE_OPERATIONS_CANONICAL_DIGEST,
     _canonical_status_digest: str = _PHYSICAL_ALLOWED_STATUS_DIGEST,
 ) -> None:
-    """Reject replacement or mutation of every physical route trust root."""
 
     if (
         getattr(_manifest_module, "route_contract_bindings", None)
@@ -592,7 +563,6 @@ def _resolve_route_policy_from_sources(
     index: object,
     legacy: object,
 ) -> PhysicalRoutePolicy:
-    """Resolve a route using only caller-selected immutable route sources."""
 
     if not isinstance(endpoint_category, str):
         raise PhysicalAuditPersistenceError("endpoint_category is not an evidence endpoint")
@@ -623,11 +593,6 @@ def _resolve_route_policy_from_sources(
                     "physical route policy does not match the endpoint"
                 )
             return concrete
-        # Durable rows intentionally store the redacted audit bucket (for
-        # example ``owned`` is stored under ``quota``), while retaining the
-        # concrete operation.  Resolve that fixed operation-to-bucket alias
-        # before rejecting it; only a canonical policy with the same bucket,
-        # method, and side-effect bit is accepted.
         aliased = next(
             (
                 policy
@@ -720,13 +685,6 @@ def physical_route_policy(
 
 
 def _make_physical_route_capabilities():
-    """Capture the physical route trust root in private closures.
-
-    Module attributes are intentionally retained as inspection/compatibility
-    caches, but no runtime caller treats a rebinding of those names as a new
-    policy.  In particular, replacing a resolver and a former trusted alias
-    together cannot change the resolver captured here.
-    """
 
     canonical_policies = _PHYSICAL_ROUTE_POLICIES_SOURCE
     canonical_index = _PHYSICAL_ROUTE_POLICY_INDEX_SOURCE
@@ -862,9 +820,6 @@ def _make_physical_route_capabilities():
     return resolver, assert_resolver_integrity
 
 
-# Descriptive aliases used by the evidence importer and integrations.  These
-# are public derived references; the resolver closure above is the only trust
-# root used by runtime paths.
 _PHYSICAL_ROUTE_POLICY_RESOLVER, _PHYSICAL_ROUTE_POLICY_GUARD = (
     _make_physical_route_capabilities()
 )
@@ -874,14 +829,6 @@ _assert_physical_route_policy_resolver_integrity = _PHYSICAL_ROUTE_POLICY_GUARD
 
 
 def _make_service_capability_capabilities():
-    """Capture the exact service-capability checker used by the sink.
-
-    The imported helper is a compatibility alias only.  Sink construction and
-    ownership checks use this closure, which also validates the manifest
-    capability guard and every local/source-module alias before checking a
-    value.  Rebinding the checker to an always-true function therefore cannot
-    manufacture an evidence sink.
-    """
 
     checker = _MANIFEST_SERVICE_CAPABILITY_CHECKER
     checker_guard = _MANIFEST_SERVICE_CAPABILITY_GUARD
@@ -981,7 +928,6 @@ def _make_service_capability_capabilities():
 
 
 def _make_sink_route_capabilities():
-    """Capture the route policy used by ``StateDBPhysicalAuditSink.begin``."""
 
     resolver = _PHYSICAL_ROUTE_POLICY_RESOLVER
     route_guard = _PHYSICAL_ROUTE_POLICY_GUARD
@@ -1069,7 +1015,6 @@ def _service_capability_entry(
     _checker=_SERVICE_CAPABILITY_CHECKER,
     _guard=_SERVICE_CAPABILITY_GUARD,
 ) -> bool:
-    """Check a capability through the closure captured at module load."""
 
     _guard()
     return bool(_checker(value))
@@ -1088,7 +1033,6 @@ def _sink_route_policy_entry(
     _resolver=_SINK_ROUTE_POLICY_RESOLVER,
     _guard=_SINK_ROUTE_POLICY_GUARD,
 ) -> PhysicalRoutePolicy:
-    """Resolve a sink route through the fixed, non-caller-replaceable closure."""
 
     _guard()
     return _resolver(endpoint_category, operation, method, side_effecting)
@@ -1100,7 +1044,6 @@ _SINK_ROUTE_POLICY_ENTRY_REFS.update(
 
 
 def _sink_route_policy_guard_entry(_guard=_SINK_ROUTE_POLICY_GUARD) -> None:
-    """Run the sink route guard captured at module initialization."""
 
     _guard()
 
@@ -1118,7 +1061,6 @@ def _resolve_sink_route_policy(
     _resolver=_SINK_ROUTE_POLICY_RESOLVER,
     _guard=_SINK_ROUTE_POLICY_GUARD,
 ) -> PhysicalRoutePolicy:
-    """Resolve a sink route through a factory-captured entry point."""
 
     _guard()
     return _resolver(endpoint_category, operation, method, side_effecting)
@@ -1133,13 +1075,6 @@ _SINK_ROUTE_POLICY_ENTRY_REFS_FREEZE()
 def _trusted_sink_route_guard(
     _guard=_SINK_ROUTE_POLICY_GUARD,
 ) -> None:
-    """Run the sink route guard captured by the factory.
-
-    The public entry wrappers and their registry are compatibility surfaces.
-    Runtime sink methods use this default-captured capability directly so
-    rebinding either wrapper cannot replace the route trust root.  The
-    captured guard still checks those aliases and the immutable snapshot.
-    """
 
     _guard()
 
@@ -1152,14 +1087,12 @@ def _trusted_sink_route_policy(
     _resolver=_SINK_ROUTE_POLICY_RESOLVER,
     _guard=_SINK_ROUTE_POLICY_GUARD,
 ) -> PhysicalRoutePolicy:
-    """Resolve a sink route through the factory-captured capability."""
 
     _guard()
     return _resolver(endpoint_category, operation, method, side_effecting)
 
 
 def _non_reentrant_sink_call(function):
-    """Reject recursive ``begin``/``finish`` before another transaction starts."""
 
     @wraps(function)
     def guarded(self, *args, **kwargs):
@@ -1292,7 +1225,6 @@ def _assert_safe_identifier_integrity(
     _canonical=_SAFE_IDENTIFIER_CANONICAL,
     _canonical_code=_SAFE_IDENTIFIER_CANONICAL_CODE,
 ) -> None:
-    """Keep every producer and consumer on the same identifier validator."""
 
     current = globals().get("_safe_identifier")
     if (
@@ -1324,13 +1256,6 @@ def _sink_identifier_capability_entry(
     name: str,
     _capability=_safe_identifier_capability,
 ) -> str:
-    """Validate an identifier through the captured canonical capability.
-
-    Construction and read-only query helpers are not wrapped by
-    ``_bind_sink_lifecycle``, so they use this entry with the canonical
-    capability captured as a default.  Rebinding the module alias to a looser
-    validator is rejected before the value can be stored or echoed.
-    """
 
     current = globals().get("_safe_identifier_capability")
     if (
@@ -1344,13 +1269,6 @@ def _sink_identifier_capability_entry(
 
 
 def _make_sink_outcome_capabilities():
-    """Capture the physical terminal vocabulary for durable sink writes.
-
-    The module-level sets and validator names are compatibility aliases.  A
-    sink must continue using the exact vocabulary captured at import time,
-    while also rejecting any replacement of those aliases before it writes a
-    terminal row.
-    """
 
     physical_results = _SAFE_RESULTS
     physical_error_kinds = _SAFE_ERROR_KINDS
@@ -1422,7 +1340,6 @@ def _make_sink_outcome_capabilities():
 def _trusted_sink_outcome_guard(
     _guard=_SINK_OUTCOME_GUARD,
 ) -> None:
-    """Run the sink outcome guard captured by the enum factory."""
 
     _guard()
 
@@ -1431,7 +1348,6 @@ def _trusted_sink_result(
     value: object,
     _validator=_SINK_SAFE_RESULT,
 ) -> str:
-    """Validate a result through the factory-captured enum capability."""
 
     return _validator(value)
 
@@ -1440,19 +1356,11 @@ def _trusted_sink_error_kind(
     value: object,
     _validator=_SINK_SAFE_ERROR_KIND,
 ) -> Optional[str]:
-    """Validate an error kind through the factory-captured enum capability."""
 
     return _validator(value)
 
 
 def _make_sink_lifecycle_capabilities():
-    """Capture the trusted sink lifecycle entry points.
-
-    The ``_trusted_*`` names remain compatibility aliases for integrations and
-    inspection.  Runtime lifecycle methods use these factory-captured
-    closures instead, while the closures fail closed if a compatibility alias
-    is rebound before a row can be written or exported.
-    """
 
     route_guard = _trusted_sink_route_guard
     route_policy = _trusted_sink_route_policy
@@ -1541,7 +1449,6 @@ def _make_sink_lifecycle_capabilities():
 def _sink_lifecycle_route_guard_entry(
     _guard=_SINK_LIFECYCLE_ROUTE_GUARD,
 ) -> None:
-    """Invoke the sink route capability captured at module initialization."""
 
     _guard()
 
@@ -1554,7 +1461,6 @@ def _sink_lifecycle_route_policy_entry(
     _resolver=_SINK_LIFECYCLE_ROUTE_POLICY,
     _guard=_SINK_LIFECYCLE_ROUTE_GUARD,
 ) -> PhysicalRoutePolicy:
-    """Resolve a route through the lifecycle capability, never its alias."""
 
     _guard()
     return _resolver(endpoint_category, operation, method, side_effecting)
@@ -1563,7 +1469,6 @@ def _sink_lifecycle_route_policy_entry(
 def _sink_lifecycle_outcome_guard_entry(
     _guard=_SINK_LIFECYCLE_OUTCOME_GUARD,
 ) -> None:
-    """Invoke the sink outcome capability captured at module initialization."""
 
     _guard()
 
@@ -1573,7 +1478,6 @@ def _sink_lifecycle_result_entry(
     _validator=_SINK_LIFECYCLE_RESULT,
     _guard=_SINK_LIFECYCLE_OUTCOME_GUARD,
 ) -> str:
-    """Validate a result through the lifecycle capability, never its alias."""
 
     _guard()
     return _validator(value)
@@ -1584,23 +1488,12 @@ def _sink_lifecycle_error_kind_entry(
     _validator=_SINK_LIFECYCLE_ERROR_KIND,
     _guard=_SINK_LIFECYCLE_OUTCOME_GUARD,
 ) -> Optional[str]:
-    """Validate an error kind through the lifecycle capability, never its alias."""
 
     _guard()
     return _validator(value)
 
 
 def _bind_sink_lifecycle(function):
-    """Bind lifecycle capabilities around every durable sink operation.
-
-    Method bodies use the entry wrappers above rather than looking up the
-    factory products by module name.  This decorator captures the lifecycle
-    route guard and entry identities, so rebinding either compatibility surface
-    is rejected before a method can read or write StateDB rows.  The
-    safe-identifier capability is part of that capture because every durable
-    identifier (run, node, attempt, event, probe) passes through it before a
-    row is written or echoed.
-    """
 
     route_guard = _SINK_LIFECYCLE_ROUTE_GUARD
     outcome_guard = _SINK_LIFECYCLE_OUTCOME_GUARD
@@ -1631,8 +1524,6 @@ def _bind_sink_lifecycle(function):
             raise PhysicalAuditPersistenceError(
                 "sink safe identifier capability was replaced"
             )
-        # Outcome and evidence vocabulary guards must run before the wrapped
-        # method can validate arguments, open a transaction, or persist a row.
         outcome_guard()
         contract_enum_guard()
         route_guard()
@@ -1711,16 +1602,6 @@ def _json_safe_polling(value: object) -> List[Dict[str, object]]:
 
 
 def _sanitize_controlled_event(value: Mapping[str, object]) -> Dict[str, object]:
-    """Validate and retain only the exact evidence event contract.
-
-    Event records are control-plane metadata, but they are still persisted in
-    the same StateDB as the raw HTTP facts.  Accepting an arbitrary mapping
-    here would allow credentials, URLs, paths, or business identifiers to be
-    smuggled into ``event_json``.  Requiring the exact per-kind key set also
-    means a partial event can never be exported as if it were a valid
-    controlled event; callers must supply the complete evidence facts or the
-    registration fails closed.
-    """
     event = dict(value)
     kind = event.get("kind")
     if not isinstance(kind, str) or kind not in _CONTROLLED_EVENT_KINDS:
@@ -1781,9 +1662,6 @@ def _sanitize_controlled_event(value: Mapping[str, object]) -> Dict[str, object]
         if confirmation not in {"present_valid", "absent_confirmed"}:
             raise PhysicalAuditPersistenceError("status_confirm_result is unsupported")
         normalized["status_confirm_result"] = confirmation
-    # No other free-form string fields are part of the contract.  The two
-    # reference fields above are deliberately identifier constrained, and all
-    # remaining values are numbers, booleans, or fixed enums.
     return {field: normalized[field] for field in sorted(required)}
 
 
@@ -1914,11 +1792,8 @@ _SERVICE_OWNED_SINKS = WeakKeyDictionary()
 
 
 def _is_probe_service_owner(value: object) -> bool:
-    """Return true only for the concrete service that owns evidence sinks."""
 
     try:
-        # Keep the import local: service.py imports this module while it is
-        # defining ProbeService, but calls this check only after construction.
         from .service import ProbeService
     except (ImportError, AttributeError):
         return False
@@ -2003,8 +1878,6 @@ class StateDBPhysicalAuditSink:
         T_u_start: Optional[float] = None,
         T_u_deadline: Optional[float] = None,
     ) -> str:
-        # The route resolver and guard are fixed by this module's factory; the
-        # public lifecycle method intentionally has no override seam.
         _sink_lifecycle_route_guard_entry()
         endpoint = _safe_identifier_capability(endpoint_category, "endpoint_category")
         operation_value = _safe_identifier_capability(operation, "operation")
@@ -2154,21 +2027,12 @@ class StateDBPhysicalAuditSink:
                             raise PhysicalAuditPersistenceError(
                                 "successful physical HTTP status is outside the route contract"
                             )
-                    # A test/frozen clock may not advance between begin and
-                    # finish.  Preserve the physical attempt's monotonic
-                    # ordering while never accepting a caller-supplied early
-                    # confirmation timestamp.
                     terminal_time = max(terminal_time, start)
                     if terminal_time > deadline:
                         raise PhysicalAuditPersistenceError(
                             "physical terminal is outside the request deadline"
                         )
                     if result == "ok":
-                        # The sink owns both physical terminal facts.  Caller
-                        # timestamps are accepted only as a compatibility
-                        # input and are canonicalized to the terminal
-                        # observation; they can never move a fact before or
-                        # after the response that actually closed the row.
                         if row["endpoint_category"] == "probe_upload":
                             success_time = terminal_time
                         confirm_time = terminal_time
@@ -2782,13 +2646,6 @@ def _create_service_owned_physical_audit_sink(
     service_owner: object = None,
     client: object = None,
 ) -> StateDBPhysicalAuditSink:
-    """Construct the only sink shape accepted by an evidence-mode client.
-
-    A valid capability is necessary but not sufficient.  The concrete
-    ``ProbeService`` and its exact web client must participate in the
-    handshake, so a caller cannot turn a standalone sink into an evidence
-    authorization by passing ``required=True``.
-    """
 
     if (
         not _is_probe_service_owner(service_owner)
@@ -2833,7 +2690,6 @@ def _is_service_owned_physical_audit_sink(
     service_owner: object = None,
     client: object = None,
 ) -> bool:
-    """Check object identity, capability, construction nonce and ownership."""
 
     if type(sink) is not StateDBPhysicalAuditSink or not _service_capability_entry(capability):
         return False

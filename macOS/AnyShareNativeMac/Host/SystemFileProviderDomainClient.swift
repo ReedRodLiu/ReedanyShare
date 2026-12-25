@@ -19,6 +19,16 @@ final class SystemFileProviderDomainClient: FileProviderDomainClient {
       completionBox.value(error)
     }
   }
+
+  func removeDomain(
+    _ domain: NSFileProviderDomain,
+    completion: @escaping ((any Error)?) -> Void
+  ) {
+    let completionBox = SendableCompletionBox(completion)
+    NSFileProviderManager.remove(domain) { error in
+      completionBox.value(error)
+    }
+  }
 }
 
 /// FileProvider's legacy callbacks are bridged explicitly; callers still route UI work to the main actor.

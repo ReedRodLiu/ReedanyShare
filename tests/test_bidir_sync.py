@@ -61,7 +61,9 @@ class MemoryEndpoint:
 class BidirectionalSyncTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name)
+        # Resolve symlinks (e.g. macOS /var -> /private/var) so the state
+        # security check sees canonical parent directories.
+        self.root = Path(self.temp.name).resolve()
         self.local_root = self.root / "local"
         self.local_root.mkdir()
         self.state_path = self.root / "state" / "sync.sqlite3"

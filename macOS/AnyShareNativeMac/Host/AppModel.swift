@@ -10,6 +10,8 @@ final class AppModel: ObservableObject {
   private let versionedConfiguration = NativeFileProviderConfiguration.versionedLive
   private let service: DomainRegistrationService
   private let versionedService: DomainRegistrationService
+  private let versionedDiagnosticsProvider: any VersionedDomainDiagnosticsProviding
+  private let versionedRemovalController: VersionedDomainRemovalController
 
   init(
     service: DomainRegistrationService = DomainRegistrationService(
@@ -19,10 +21,21 @@ final class AppModel: ObservableObject {
     versionedService: DomainRegistrationService = DomainRegistrationService(
       configuration: .versionedLive,
       client: SystemFileProviderDomainClient()
-    )
+    ),
+    versionedDiagnosticsProvider: (any VersionedDomainDiagnosticsProviding)? = nil
   ) {
     self.service = service
     self.versionedService = versionedService
+    let provider = versionedDiagnosticsProvider ?? LoopbackVersionedDiagnosticsProvider()
+    self.versionedDiagnosticsProvider = provider
+    self.versionedRemovalController = VersionedDomainRemovalController(
+      service: versionedService,
+      diagnosticsProvider: provider
+    )
+  }
+
+  func setStatus(_ message: String) {
+    status = message
   }
 
   func registerTestDomain() {
@@ -173,15 +186,56 @@ final class AppModel: ObservableObject {
       self.status = "The versioned live domain is not available."
       return
     }
-    manager.signalEnumerator(for: .workingSet) { [weak self] error in
-      Task { @MainActor in
-        guard let self else { return }
-        if let error {
-          self.status = "Versioned refresh failed: \(error.localizedDescription)"
-        } else {
-          self.status = "Versioned working-set refresh signal sent."
+    status = "Requesting versioned root and working-set re-enumeration..."
+    manager.signalEnumerator(for: .workingSet) { [weak self] workingSetError in
+      manager.signalEnumerator(for: .rootContainer) { [weak self] rootError in
+        Task { @MainActor [weak self] in
+          guard let self else { return }
+          if let workingSetError {
+            self.status =
+              "Versioned working-set signal failed: \(workingSetError.localizedDescription)"
+          } else if let rootError {
+            self.status =
+              "Versioned root signal failed after working-set signal: \(rootError.localizedDescription)"
+          } else {
+            self.status = "Versioned root and working-set refresh signals sent."
+          }
         }
       }
     }
   }
+
+  func evictVersionedItem(identifier: String) {
+    let domain = versionedConfiguration.makeDomain()
+    guard let manager = NSFileProviderManager(for: domain) else {
+      self.status = "The versioned live domain is not available. Register it first."
+      return
+    }
+    let itemIdentifier = NSFileProviderItemIdentifier(rawValue: identifier)
+    status = "Requesting eviction of versioned item \(identifier)..."
+    manager.evictItem(identifier: itemIdentifier) { [weak self] error in
+      Task { @MainActor in
+        guard let self else { return }
+        if let error {
+          self.status = "Versioned eviction failed for \(identifier): \(error.localizedDescription)"
+        } else {
+          self.status = "Versioned eviction completed for \(identifier)."
+        }
+      }
+    }
+  }
+
+  func assessVersionedDomainRemoval(
+    completion: @escaping (VersionedDomainRemovalDecision) -> Void
+  ) {
+    versionedRemovalController.assessRemoval(completion: completion)
+  }
+
+  func removeVersionedDomainIfSafe(
+    confirmed: Bool,
+    completion: @escaping (VersionedDomainRemovalResult) -> Void
+  ) {
+    versionedRemovalController.removeIfSafe(confirmed: confirmed, completion: completion)
+  }
 }
+

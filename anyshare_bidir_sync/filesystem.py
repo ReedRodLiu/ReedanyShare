@@ -163,8 +163,6 @@ class FilesystemEndpoint:
                         if _is_reparse(item_stat):
                             continue
                         if _TEMP_NAME.fullmatch(entry.name):
-                            # A crash can leave an unpublished same-directory
-                            # staging file. Never treat it as user content.
                             continue
                         relative = f"{prefix}/{entry.name}" if prefix else entry.name
                         safe = validate_relative_path(relative)
@@ -266,7 +264,6 @@ class FilesystemEndpoint:
             os.close(descriptor)
 
         try:
-            # Recheck both the parents and leaf immediately before publication.
             self._assert_parent_chain(safe, create=False)
             if self._hash_if_present(safe) != expected:
                 raise ConcurrentModificationError(
@@ -370,6 +367,4 @@ class FilesystemEndpoint:
         except FileNotFoundError:
             return
         except (OSError, UnsafePathError):
-            # If a parent changed into an unsafe path, leaving the random temp
-            # file is safer than traversing a reparse point to remove it.
             return

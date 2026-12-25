@@ -21,7 +21,7 @@ from .endpoint import (
     validate_relative_path,
     validate_sha256,
 )
-from .state import SyncState
+from .state import SyncState, VersionPublishIntent, VersionPublishIntents
 
 
 _VERSION_FILE_NAME = re.compile(r"^([0-9a-f]{64})\.(json|data)$")
@@ -70,12 +70,22 @@ class VersionStore:
         data: bytes,
         *,
         parent_record_id: str | None = None,
+        intents: VersionPublishIntents | None = None,
     ) -> VersionRecord:
         path = _validate_logical_path(relative_path)
         if not isinstance(data, bytes):
             raise TypeError("version content must be bytes")
         parent = validate_sha256(parent_record_id)
         record = self._record_for(path, parent, data)
+
+        if intents is not None:
+            intents.begin(
+                relative_path=record.relative_path,
+                record_id=record.record_id,
+                parent_record_id=record.parent_record_id,
+                sha256=record.sha256,
+                size=record.size,
+            )
 
         existing_content = self._read_optional(record.content_name)
         if existing_content is None:
@@ -92,7 +102,37 @@ class VersionStore:
             raise EndpointVerificationError(
                 "existing version content does not match its record"
             )
+        if intents is not None:
+            intents.mark_phase(record.relative_path, record.record_id, "content_uploaded")
 
+        encoded = self._encode_record(record)
+        existing_record = self._read_optional(record.record_name)
+        if existing_record is None:
+            self.endpoint.write_bytes(
+                record.record_name,
+                encoded,
+                expected_sha256=None,
+            )
+            existing_record = self.endpoint.read_bytes(record.record_name)
+        if existing_record != encoded:
+            raise EndpointVerificationError(
+                "existing version record does not match its identity"
+            )
+        if intents is not None:
+            intents.mark_phase(record.relative_path, record.record_id, "record_published")
+            intents.clear(record.relative_path, record.record_id)
+        return record
+
+    def publish_record_only(self, record: VersionRecord) -> VersionRecord:
+        """Finalize publication when content_name already exists and matches."""
+
+        existing_content = self._read_optional(record.content_name)
+        if existing_content is None:
+            raise FileNotFoundError(record.content_name)
+        if len(existing_content) != record.size or sha256_bytes(existing_content) != record.sha256:
+            raise EndpointVerificationError(
+                "existing version content does not match its record"
+            )
         encoded = self._encode_record(record)
         existing_record = self._read_optional(record.record_name)
         if existing_record is None:
@@ -238,11 +278,25 @@ class VersionStore:
             return None
 
 
+def conflict_copy_path(relative_path: str, record_id: str) -> str:
+    """Return a deterministic reserved local path for a preserved fork version."""
+
+    safe = _validate_logical_path(relative_path)
+    digest = validate_sha256(record_id)
+    assert digest is not None
+    return f".anyshare-sync-conflicts/{digest[:12]}/{safe}"
+
+
 @dataclass(frozen=True)
 class VersionSyncCycleResult:
     published: tuple[str, ...] = ()
     downloaded: tuple[str, ...] = ()
     unchanged: tuple[str, ...] = ()
+    conflicts: tuple[str, ...] = ()
+    conflict_copies: tuple[str, ...] = ()
+    failed: tuple[tuple[str, str], ...] = ()
+    reconciled: tuple[str, ...] = ()
+    pending: tuple[str, ...] = ()
 
 
 class VersionSyncEngine:
@@ -286,8 +340,6 @@ class VersionSyncEngine:
     @staticmethod
     def _heads(records: list[VersionRecord]) -> list[VersionRecord]:
         parents = {record.parent_record_id for record in records if record.parent_record_id}
-        # Validate that every non-empty parent refers to an existing record for
-        # the same logical path. A missing parent is an incomplete record set.
         ids = {record.record_id for record in records}
         for record in records:
             if record.parent_record_id is not None and record.parent_record_id not in ids:
@@ -352,15 +404,136 @@ class VersionSyncEngine:
             ):
                 return False
         return True
+    def reconcile_pending_intents(
+        self,
+        intents: VersionPublishIntents,
+    ) -> tuple[list[str], list[tuple[str, str]], list[str]]:
+        """Reconcile interrupted publishes before normal scanning (no duplicates)."""
+
+        reconciled: list[str] = []
+        failed: list[tuple[str, str]] = []
+        pending_paths: list[str] = []
+        for path, intent in sorted(intents.pending().items()):
+            record = VersionRecord(
+                record_id=intent.record_id,
+                relative_path=intent.relative_path,
+                parent_record_id=intent.parent_record_id,
+                sha256=intent.sha256,
+                size=intent.size,
+            )
+            try:
+                encoded = self.versions._encode_record(record)
+                existing_record = self.versions._read_optional(record.record_name)
+                if existing_record is not None:
+                    if existing_record != encoded:
+                        raise EndpointVerificationError(
+                            "existing version record does not match pending intent"
+                        )
+                    self.versions.publish_record_only(record)
+                    self._set_base(path, record.record_id)
+                    intents.mark_phase(path, record.record_id, "record_published")
+                    intents.clear(path, record.record_id)
+                    reconciled.append(path)
+                    continue
+
+                existing_content = self.versions._read_optional(record.content_name)
+                if existing_content is not None:
+                    if (
+                        len(existing_content) != record.size
+                        or sha256_bytes(existing_content) != record.sha256
+                    ):
+                        raise EndpointVerificationError(
+                            "existing content does not match pending intent"
+                        )
+                    intents.mark_phase(path, record.record_id, "content_uploaded")
+                    self.versions.publish_record_only(record)
+                    self._set_base(path, record.record_id)
+                    intents.mark_phase(path, record.record_id, "record_published")
+                    intents.clear(path, record.record_id)
+                    reconciled.append(path)
+                    continue
+
+                local_bytes = self.local.read_bytes(path)
+                if len(local_bytes) != record.size or sha256_bytes(local_bytes) != record.sha256:
+                    pending_paths.append(path)
+                    continue
+                self.versions.publish(
+                    path,
+                    local_bytes,
+                    parent_record_id=record.parent_record_id,
+                    intents=intents,
+                )
+                self._set_base(path, record.record_id)
+                reconciled.append(path)
+            except VersionLayoutError:
+                raise
+            except (OSError, EndpointVerificationError, SyncError, TimeoutError, ConnectionError) as exc:
+                failed.append((path, type(exc).__name__))
+                pending_paths.append(path)
+        return reconciled, failed, pending_paths
+
+    def _publish_item(
+        self,
+        path: str,
+        content: bytes,
+        *,
+        parent_record_id: str | None = None,
+        intents: VersionPublishIntents | None = None,
+    ) -> VersionRecord:
+        if intents is not None:
+            return self.versions.publish(
+                path,
+                content,
+                parent_record_id=parent_record_id,
+                intents=intents,
+            )
+        if parent_record_id is not None:
+            return self.versions.publish(
+                path,
+                content,
+                parent_record_id=parent_record_id,
+            )
+        return self.versions.publish(path, content)
+
+    def _preserve_conflict_copy(self, record: VersionRecord) -> str | None:
+        copy_path = conflict_copy_path(record.relative_path, record.record_id)
+        try:
+            existing = self.local.read_bytes(copy_path)
+            if len(existing) == record.size and sha256_bytes(existing) == record.sha256:
+                return copy_path
+        except FileNotFoundError:
+            pass
+        _, content = self.versions.read_version(record.record_id)
+        try:
+            self.local.write_bytes(copy_path, content, expected_sha256=None)
+        except ConcurrentModificationError:
+            return copy_path
+        return copy_path
+
     def sync_once(
         self,
         *,
         stability_delay: float | None = None,
         stability_check: object | None = None,
+        preserve_conflicts: bool = False,
+        isolate_failures: bool = False,
+        intents: VersionPublishIntents | None = None,
     ) -> VersionSyncCycleResult:
+        reconciled: list[str] = []
+        failed: list[tuple[str, str]] = []
+        pending_paths: list[str] = []
+        if intents is not None:
+            reconciled, rec_failed, pending_paths = self.reconcile_pending_intents(intents)
+            failed.extend(rec_failed)
+
         records = self.versions.prepare()
+        raw_local_paths = (
+            [path for path in self.local.list_files() if not is_conflict_path(path)]
+            if preserve_conflicts
+            else list(self.local.list_files())
+        )
         local_paths = self._validate_paths(
-            self.local.list_files(),
+            raw_local_paths,
             (record.relative_path for record in records),
         )
         local_path_set = set(local_paths)
@@ -371,126 +544,219 @@ class VersionSyncEngine:
         heads_by_path = {
             path: self._heads(candidates) for path, candidates in by_path.items()
         }
-        # Concurrent forks are the only case that needs ticket 03 handling.
-        for path, heads in heads_by_path.items():
+        conflicts: list[str] = []
+        conflict_copies: list[str] = []
+        for path, heads in sorted(heads_by_path.items()):
             if len(heads) > 1:
-                raise SyncError(
-                    "concurrent versions for one path require version selection"
-                )
+                if not preserve_conflicts:
+                    raise SyncError(
+                        "concurrent versions for one path require version selection"
+                    )
+                conflicts.append(path)
+                for head_record in sorted(heads, key=lambda item: item.record_id):
+                    try:
+                        saved = self._preserve_conflict_copy(head_record)
+                        if saved is not None:
+                            conflict_copies.append(saved)
+                    except (OSError, EndpointVerificationError, SyncError, TimeoutError, ConnectionError) as exc:
+                        if not isolate_failures:
+                            raise
+                        failed.append((path, type(exc).__name__))
 
         published: list[str] = []
         unchanged: list[str] = []
         downloaded: list[str] = []
+        failed_set = {item[0] for item in failed}
         for path in local_paths:
-            content = self.local.read_bytes(path)
-            local_hash = sha256_bytes(content)
-            candidates = by_path.get(path, [])
-            if not candidates:
-                if not self._is_stable_local(
-                    path,
-                    content,
-                    stability_delay=stability_delay,
-                    stability_check=stability_check,
-                ):
-                    continue
-                record = self.versions.publish(path, content)
-                by_path.setdefault(path, []).append(record)
-                heads_by_path[path] = [record]
-                self._set_base(path, record.record_id)
-                published.append(path)
+            if path in failed_set and isolate_failures:
                 continue
-
-            heads = heads_by_path.get(path)
-            if heads is None:
-                heads = self._heads(candidates)
-                heads_by_path[path] = heads
-            head = heads[0] if heads else candidates[-1]
-            base = self._base_for(path)
-
-            if local_hash == head.sha256:
-                unchanged.append(path)
-                self._set_base(path, head.record_id)
-                continue
-
-            if base == head.record_id:
-                # Local edit after the synchronized head.
-                if not self._is_stable_local(
-                    path,
-                    content,
-                    stability_delay=stability_delay,
-                    stability_check=stability_check,
-                ):
-                    continue
-                record = self.versions.publish(
-                    path,
-                    content,
-                    parent_record_id=head.record_id,
-                )
-                by_path[path] = by_path.get(path, []) + [record]
-                self._set_base(path, record.record_id)
-                published.append(path)
-                continue
-
-            base_record = None
-            if base is not None:
-                base_record = next(
-                    (item for item in candidates if item.record_id == base),
-                    None,
-                )
-            if (
-                base_record is not None
-                and base in self._ancestors(head, candidates)
-                and local_hash == base_record.sha256
-            ):
-                # Remote advanced; validate and fetch the complete head.
-                try:
-                    _, remote_content = self.versions.read_version(head.record_id)
-                except EndpointVerificationError:
-                    # Keep the previous complete local version.
-                    continue
-                try:
-                    self.local.write_bytes(
+            try:
+                content = self.local.read_bytes(path)
+                local_hash = sha256_bytes(content)
+                candidates = by_path.get(path, [])
+                if not candidates:
+                    if not self._is_stable_local(
                         path,
-                        remote_content,
-                        expected_sha256=base_record.sha256,
+                        content,
+                        stability_delay=stability_delay,
+                        stability_check=stability_check,
+                    ):
+                        continue
+                    record = self._publish_item(path, content, intents=intents)
+                    by_path.setdefault(path, []).append(record)
+                    heads_by_path[path] = [record]
+                    self._set_base(path, record.record_id)
+                    published.append(path)
+                    continue
+
+                heads = heads_by_path.get(path)
+                if heads is None:
+                    heads = self._heads(candidates)
+                    heads_by_path[path] = heads
+                if len(heads) > 1:
+                    if any(item.sha256 == local_hash and item.size == len(content) for item in candidates):
+                        continue
+                    if not self._is_stable_local(
+                        path,
+                        content,
+                        stability_delay=stability_delay,
+                        stability_check=stability_check,
+                    ):
+                        continue
+                    base = self._base_for(path)
+                    parent_id = base if base and any(item.record_id == base for item in candidates) else None
+                    record = self._publish_item(
+                        path,
+                        content,
+                        parent_record_id=parent_id,
+                        intents=intents,
                     )
+                    by_path[path].append(record)
+                    heads_by_path[path] = self._heads(by_path[path])
+                    saved = self._preserve_conflict_copy(record)
+                    if saved is not None:
+                        conflict_copies.append(saved)
+                    if path not in conflicts:
+                        conflicts.append(path)
+                    published.append(path)
+                    continue
+
+                head = heads[0] if heads else candidates[-1]
+                base = self._base_for(path)
+
+                if local_hash == head.sha256:
+                    unchanged.append(path)
+                    self._set_base(path, head.record_id)
+                    continue
+
+                if base == head.record_id:
+                    if not self._is_stable_local(
+                        path,
+                        content,
+                        stability_delay=stability_delay,
+                        stability_check=stability_check,
+                    ):
+                        continue
+                    record = self._publish_item(
+                        path,
+                        content,
+                        parent_record_id=head.record_id,
+                        intents=intents,
+                    )
+                    by_path[path] = by_path.get(path, []) + [record]
+                    heads_by_path[path] = [record]
+                    self._set_base(path, record.record_id)
+                    published.append(path)
+                    continue
+
+                base_record = None
+                if base is not None:
+                    base_record = next(
+                        (item for item in candidates if item.record_id == base),
+                        None,
+                    )
+                if (
+                    base_record is not None
+                    and base in self._ancestors(head, candidates)
+                    and local_hash == base_record.sha256
+                ):
+                    try:
+                        _, remote_content = self.versions.read_version(head.record_id)
+                    except EndpointVerificationError:
+                        continue
+                    try:
+                        self.local.write_bytes(
+                            path,
+                            remote_content,
+                            expected_sha256=base_record.sha256,
+                        )
+                    except ConcurrentModificationError:
+                        continue
+                    self._set_base(path, head.record_id)
+                    downloaded.append(path)
+                    continue
+
+                if not preserve_conflicts:
+                    raise SyncError(
+                        "conflicting updates for " + path + " require version selection"
+                    )
+                if not self._is_stable_local(
+                    path,
+                    content,
+                    stability_delay=stability_delay,
+                    stability_check=stability_check,
+                ):
+                    continue
+                parent_id = base_record.record_id if base_record is not None else None
+                local_record = self._publish_item(
+                    path,
+                    content,
+                    parent_record_id=parent_id,
+                    intents=intents,
+                )
+                by_path[path].append(local_record)
+                heads_by_path[path] = self._heads(by_path[path])
+                for head_record in sorted(heads_by_path[path], key=lambda item: item.record_id):
+                    saved = self._preserve_conflict_copy(head_record)
+                    if saved is not None:
+                        conflict_copies.append(saved)
+                if path not in conflicts:
+                    conflicts.append(path)
+                published.append(path)
+            except VersionLayoutError:
+                raise
+            except (OSError, EndpointVerificationError, SyncError, TimeoutError, ConnectionError) as exc:
+                if not isolate_failures:
+                    raise
+                failed.append((path, type(exc).__name__))
+                if intents is not None:
+                    pending_paths.append(path)
+
+        for path in sorted(set(by_path) - local_path_set):
+            if path in failed_set and isolate_failures:
+                continue
+            try:
+                candidates = by_path[path]
+                heads = self._heads(candidates)
+                if len(heads) > 1:
+                    if not preserve_conflicts:
+                        raise SyncError(
+                            "concurrent versions for one path require version selection"
+                        )
+                    if path not in conflicts:
+                        conflicts.append(path)
+                    for head_record in sorted(heads, key=lambda item: item.record_id):
+                        saved = self._preserve_conflict_copy(head_record)
+                        if saved is not None:
+                            conflict_copies.append(saved)
+                    continue
+                head = heads[0] if heads else candidates[-1]
+                try:
+                    _, content = self.versions.read_version(head.record_id)
+                except EndpointVerificationError:
+                    continue
+                try:
+                    self.local.write_bytes(path, content, expected_sha256=None)
                 except ConcurrentModificationError:
-                    # Concurrent local change: do not clobber.
                     continue
                 self._set_base(path, head.record_id)
                 downloaded.append(path)
-                continue
-            # Both sides changed, or there is no trusted base. Leave this to
-            # the conflict handling in ticket 03 instead of overwriting.
-            raise SyncError(
-                "conflicting updates for " + path + " require version selection"
-            )
-
-        for path in sorted(set(by_path) - local_path_set):
-            candidates = by_path[path]
-            heads = self._heads(candidates)
-            if len(heads) > 1:
-                raise SyncError(
-                    "concurrent versions for one path require version selection"
-                )
-            head = heads[0] if heads else candidates[-1]
-            base = self._base_for(path)
-            try:
-                _, content = self.versions.read_version(head.record_id)
-            except EndpointVerificationError:
-                # An incomplete remote version must not replace local state.
-                continue
-            try:
-                self.local.write_bytes(path, content, expected_sha256=None)
-            except ConcurrentModificationError:
-                continue
-            self._set_base(path, head.record_id)
-            downloaded.append(path)
+            except VersionLayoutError:
+                raise
+            except (OSError, EndpointVerificationError, SyncError, TimeoutError, ConnectionError) as exc:
+                if not isolate_failures:
+                    raise
+                failed.append((path, type(exc).__name__))
 
         return VersionSyncCycleResult(
-            published=tuple(sorted(published)),
-            downloaded=tuple(sorted(downloaded)),
-            unchanged=tuple(sorted(unchanged)),
+            published=tuple(sorted(set(published))),
+            downloaded=tuple(sorted(set(downloaded))),
+            unchanged=tuple(sorted(set(unchanged))),
+            conflicts=tuple(sorted(set(conflicts))),
+            conflict_copies=tuple(sorted(set(conflict_copies))),
+            failed=tuple(failed),
+            reconciled=tuple(sorted(set(reconciled))),
+            pending=tuple(sorted(set(pending_paths))),
         )
 
     @staticmethod
@@ -666,3 +932,73 @@ def publish_version_file(
     if expected_parent is not None:
         raise SyncError("parent_record_id specified for new logical path " + safe_path)
     return versions.publish(safe_path, data, parent_record_id=None)
+
+
+def format_version_diagnostics(
+    result: VersionSyncCycleResult | None = None,
+    *,
+    intents: VersionPublishIntents | None = None,
+    conflict_copy_paths: Iterable[str] = (),
+    cycle_error: str | None = None,
+) -> dict[str, object]:
+    """Build a credential-free diagnostic snapshot for versioned sync."""
+
+    confirmed: list[dict[str, str]] = []
+    retry_waiting: list[dict[str, str]] = []
+    conflicts: list[dict[str, object]] = []
+    copies_by_path: dict[str, list[str]] = {}
+    for copy in sorted(set(conflict_copy_paths)):
+        parts = copy.split("/", 2)
+        if len(parts) == 3 and parts[0] == ".anyshare-sync-conflicts":
+            copies_by_path.setdefault(parts[2], []).append(copy)
+
+    if result is not None:
+        for path in result.published:
+            confirmed.append({"relative_path": path, "outcome": "published"})
+        for path in result.downloaded:
+            confirmed.append({"relative_path": path, "outcome": "downloaded"})
+        for path in result.reconciled:
+            confirmed.append({"relative_path": path, "outcome": "reconciled"})
+        for path in result.unchanged:
+            confirmed.append({"relative_path": path, "outcome": "unchanged"})
+        for path, error_name in result.failed:
+            retry_waiting.append({"relative_path": path, "stage": "sync", "error": error_name})
+        for copy in result.conflict_copies:
+            parts = copy.split("/", 2)
+            if len(parts) == 3 and parts[0] == ".anyshare-sync-conflicts":
+                copies_by_path.setdefault(parts[2], []).append(copy)
+        for path in result.conflicts:
+            conflicts.append(
+                {
+                    "relative_path": path,
+                    "conflict_copies": sorted(set(copies_by_path.get(path, ()))),
+                }
+            )
+    else:
+        for path, copies in sorted(copies_by_path.items()):
+            conflicts.append(
+                {
+                    "relative_path": path,
+                    "conflict_copies": sorted(set(copies)),
+                }
+            )
+
+    pending_reconcile: list[dict[str, object]] = []
+    if intents is not None:
+        for path, intent in sorted(intents.pending().items()):
+            pending_reconcile.append(
+                {
+                    "relative_path": path,
+                    "record_id": intent.record_id,
+                    "phase": intent.phase,
+                    "size": intent.size,
+                }
+            )
+
+    return {
+        "confirmed": confirmed,
+        "retry_waiting": retry_waiting,
+        "pending_reconcile": pending_reconcile,
+        "conflicts": conflicts,
+        "cycle_error": cycle_error,
+    }

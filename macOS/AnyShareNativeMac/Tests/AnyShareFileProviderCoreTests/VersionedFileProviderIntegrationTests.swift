@@ -115,8 +115,18 @@ final class VersionedFileProviderIntegrationTests: XCTestCase {
       .deletingLastPathComponent()  // AnyShareNativeMac
       .deletingLastPathComponent()  // macOS
       .deletingLastPathComponent()  // repo root
-    let sitePackages = repoRoot.appendingPathComponent(".venv/lib/python3.9/site-packages")
-    let pythonURL = URL(fileURLWithPath: "/usr/bin/python3")
+    let environment = ProcessInfo.processInfo.environment
+    let configuredPython = environment["ANYSHARE_TEST_PYTHON"].flatMap { $0.isEmpty ? nil : $0 }
+    let pythonCandidates = [
+      configuredPython,
+      repoRoot.appendingPathComponent(".venv/bin/python3").path,
+      repoRoot.appendingPathComponent(".venv/bin/python").path,
+      "/opt/homebrew/bin/python3",
+      "/usr/local/bin/python3",
+      "/usr/bin/python3",
+    ].compactMap { $0 }
+    let pythonPath = try XCTUnwrap(pythonCandidates.first { FileManager.default.isExecutableFile(atPath: $0) })
+    let pythonURL = URL(fileURLWithPath: pythonPath)
 
     let tempRoot = FileManager.default.temporaryDirectory
       .appendingPathComponent("as-swift-bridge-\(UUID().uuidString)", isDirectory: true)
@@ -141,8 +151,8 @@ final class VersionedFileProviderIntegrationTests: XCTestCase {
     publisher.executableURL = pythonURL
     publisher.currentDirectoryURL = repoRoot
     publisher.arguments = ["-c", publishScript]
-    var env = ProcessInfo.processInfo.environment
-    env["PYTHONPATH"] = sitePackages.path
+    var env = environment
+    env["PYTHONPATH"] = repoRoot.path
     env["PYTHONIOENCODING"] = "utf-8"
     publisher.environment = env
     let pubPipe = Pipe()
@@ -161,7 +171,7 @@ final class VersionedFileProviderIntegrationTests: XCTestCase {
         pythonExecutable: pythonURL,
         workingDirectory: repoRoot,
         localVersionRoot: remoteDir,
-        extraPythonPath: sitePackages
+        extraPythonPath: repoRoot
       )
     )
     let catalog = try bridge.fetchCatalog()
@@ -182,7 +192,7 @@ final class VersionedFileProviderIntegrationTests: XCTestCase {
         pythonExecutable: pythonURL,
         workingDirectory: repoRoot,
         localVersionRoot: resolvedRoot.appendingPathComponent("does-not-exist"),
-        extraPythonPath: sitePackages
+        extraPythonPath: repoRoot
       )
     )
     XCTAssertThrowsError(try badBridge.fetchCatalog())

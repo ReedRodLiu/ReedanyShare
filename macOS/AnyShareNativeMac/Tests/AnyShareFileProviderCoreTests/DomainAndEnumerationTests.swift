@@ -209,6 +209,7 @@ private final class RecordingEnumerationObserver: NSObject, NSFileProviderEnumer
 
 private final class RecordingChangeObserver: NSObject, NSFileProviderChangeObserver {
   private(set) var updatedItems: [any NSFileProviderItem] = []
+  private(set) var deletedIdentifiers: [NSFileProviderItemIdentifier] = []
   private(set) var finalAnchor: NSFileProviderSyncAnchor?
   private(set) var moreComing: Bool?
   private(set) var error: (any Error)?
@@ -217,7 +218,9 @@ private final class RecordingChangeObserver: NSObject, NSFileProviderChangeObser
     self.updatedItems.append(contentsOf: updatedItems)
   }
 
-  func didDeleteItems(withIdentifiers deletedItemIdentifiers: [NSFileProviderItemIdentifier]) {}
+  func didDeleteItems(withIdentifiers deletedItemIdentifiers: [NSFileProviderItemIdentifier]) {
+    self.deletedIdentifiers.append(contentsOf: deletedItemIdentifiers)
+  }
 
   func finishEnumeratingChanges(
     upTo syncAnchor: NSFileProviderSyncAnchor,

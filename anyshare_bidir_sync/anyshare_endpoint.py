@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import ipaddress
 import logging
-import os
 from hashlib import md5
 from pathlib import Path, PurePosixPath
 import re
@@ -35,7 +34,6 @@ _AUTH_REDIRECT_ROUTES = frozenset(
 
 
 def _exception_class_chain(error: BaseException, *, limit: int = 6) -> str:
-    """Return only exception type names; exception messages may contain secrets."""
 
     names: list[str] = []
     seen: set[int] = set()
@@ -48,7 +46,6 @@ def _exception_class_chain(error: BaseException, *, limit: int = 6) -> str:
 
 
 class _IndependentAnyShareWebClient(AnyShareWebClient):
-    """AnyShare client with selectable user auth and a deployment-bound TLS pin."""
 
     def __init__(
         self,
@@ -72,8 +69,6 @@ class _IndependentAnyShareWebClient(AnyShareWebClient):
 
     def _new_session(self):
         session = super()._new_session()
-        # Use only this product's explicit credentials and TLS settings; do
-        # not inherit proxy, CA override, or netrc authentication from env.
         session.trust_env = False
         if self._tls_pinned_leaf_certificate is not None:
             mount_pinned_origin(
@@ -219,7 +214,6 @@ class _IndependentAnyShareWebClient(AnyShareWebClient):
         return self._safe_field_names(payload)
 
     def _physical_request(self, *args, **kwargs):
-        """Keep web-login traffic on the configured origin and log safe metadata only."""
 
         if self.auth_mode != "web-oauth":
             return super()._physical_request(*args, **kwargs)
@@ -295,7 +289,6 @@ class _IndependentAnyShareWebClient(AnyShareWebClient):
         return result
 
     def _audited_request(self, session, method: str, url: str, *args, **kwargs):
-        """Canonicalize the one pinned IP alias before URL preflight."""
 
         route = kwargs.get("endpoint_category")
         url = self._canonicalize_pinned_auth_alias(
@@ -426,7 +419,6 @@ class _IndependentAnyShareWebClient(AnyShareWebClient):
                 close_response()
 
     def _eac_json(self, method: str, path: str, payload: dict[str, object] | None = None) -> object:
-        """Call one shipped EAC/EFS JSON route with one bounded auth recovery."""
 
         for attempt in range(2):
             session = self._session_or_authenticate()
@@ -494,7 +486,6 @@ class _IndependentAnyShareWebClient(AnyShareWebClient):
         if not isinstance(created, dict):
             raise RuntimeError("AnyShare directory creation returned an unexpected response")
         docid = self._docid(created)
-        # Confirm the exact requested name before caching the returned id.
         if not any(
             isinstance(entry, dict)
             and entry.get("name") == name
@@ -564,7 +555,6 @@ class _IndependentAnyShareWebClient(AnyShareWebClient):
     def _web_signed_download_request(
         self, url: str, headers: dict[str, str]
     ) -> tuple[str, dict[str, str]]:
-        """Constrain signed GETs to the verified origin or its pinned TCP alias."""
         resolved = urljoin(self.config.server_url.rstrip("/") + "/", url)
         parsed = urlsplit(resolved)
         expected = urlsplit(self.config.server_url)
@@ -954,15 +944,12 @@ class AnyShareEndpoint:
         finally:
             try:
                 self._release_lock(docid)
-            except Exception as exc:  # surface lock cleanup failures without secret text
+            except Exception as exc:
                 unlock_error = exc
         if unlock_error is not None:
             raise SyncError(f"remote update completed but lock release failed ({type(unlock_error).__name__})")
 
     def _upload(self, parent_docid: str, name: str, data: bytes, *, ondup: int) -> None:
-        # Keep the probe client's reviewed signed-storage validation and HTTPS
-        # verification, while passing the explicit duplicate policy selected
-        # for this add or update operation.
         self.client.upload_bytes(parent_docid, name, data, ondup=ondup)
 
     def _file_entry(self, relative_path: str) -> dict[str, Any] | None:

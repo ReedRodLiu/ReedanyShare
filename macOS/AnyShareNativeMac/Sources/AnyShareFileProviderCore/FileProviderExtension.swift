@@ -390,9 +390,15 @@ public final class FileProviderExtension: NSObject, NSFileProviderReplicatedExte
   }
 
   private func makeItem(fixture: FixtureItem) -> FixtureFileProviderItem {
-    FixtureFileProviderItem(
+    let protectedFromRelease: Bool
+    if let versioned = catalog as? VersionedLoopbackCatalog {
+      protectedFromRelease = !versioned.canSafelyEvict(identifier: fixture.identifier)
+    } else {
+      protectedFromRelease = false
+    }
+    return FixtureFileProviderItem(
       fixture: fixture,
-      isPinned: preferences?.isPinned(fixture.identifier) ?? false,
+      isPinned: protectedFromRelease || (preferences?.isPinned(fixture.identifier) ?? false),
       supportsCustomActions: preferences != nil,
       allowsWriting: catalog is VersionedLoopbackCatalog
     )

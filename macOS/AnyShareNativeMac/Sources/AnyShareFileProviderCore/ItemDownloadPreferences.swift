@@ -21,6 +21,7 @@ public final class ItemDownloadPreferences {
   private struct State: Codable {
     var revision: Int
     var pinnedIdentifiers: [String]
+    var enumerationSnapshots: [String: [String]]?
   }
 
   private let fileURL: URL
@@ -37,7 +38,7 @@ public final class ItemDownloadPreferences {
       let data = try Data(contentsOf: fileURL)
       self.state = try JSONDecoder().decode(State.self, from: data)
     } else {
-      self.state = State(revision: 0, pinnedIdentifiers: [])
+      self.state = State(revision: 0, pinnedIdentifiers: [], enumerationSnapshots: nil)
     }
     try Self.write(state, to: fileURL)
   }
@@ -70,12 +71,40 @@ public final class ItemDownloadPreferences {
       return
     }
 
-    let updatedState = State(
-      revision: state.revision + 1,
-      pinnedIdentifiers: updatedIdentifiers.sorted()
-    )
+    var updatedState = state
+    updatedState.revision = state.revision + 1
+    updatedState.pinnedIdentifiers = updatedIdentifiers.sorted()
     try Self.write(updatedState, to: fileURL)
     state = updatedState
+  }
+
+  public func recordEnumerationSnapshot(token: String, identifiers: [String]) {
+    let sorted = Array(Set(identifiers)).sorted()
+    lock.lock()
+    defer { lock.unlock() }
+    if state.enumerationSnapshots?[token] == sorted {
+      return
+    }
+    var snapshots = state.enumerationSnapshots ?? [:]
+    snapshots[token] = sorted
+    if snapshots.count > 32 {
+      snapshots = [token: sorted]
+    }
+    var updatedState = state
+    updatedState.enumerationSnapshots = snapshots
+    do {
+      try Self.write(updatedState, to: fileURL)
+      state = updatedState
+    } catch {
+      // Enumeration snapshots are an optimization for deletion tracking; a write
+      // failure degrades to anchor expiration instead of failing enumeration.
+    }
+  }
+
+  public func enumerationSnapshot(for token: String) -> [String]? {
+    lock.lock()
+    defer { lock.unlock() }
+    return state.enumerationSnapshots?[token]
   }
 
   private static func write(_ state: State, to fileURL: URL) throws {

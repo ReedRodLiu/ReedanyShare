@@ -11,15 +11,7 @@ from anyshare_sync_probe.service import PROTOCOL_NAME, ProbeService
 from anyshare_sync_probe.transport import LocalDirectoryTransport
 
 
-class FakeMonotonicClock:
-    def __init__(self, value: float = 0.0) -> None:
-        self.value = value
-
-    def __call__(self) -> float:
-        return self.value
-
-    def advance(self, seconds: float) -> None:
-        self.value += seconds
+from tests.helpers import FakeMonotonicClock
 
 
 class ProbeServiceTestCase(unittest.TestCase):

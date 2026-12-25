@@ -432,3 +432,165 @@ class SyncStateCycle:
             self.set_baseline(path, digest)
             return True
         return False
+
+
+@dataclass(frozen=True)
+class VersionPublishIntent:
+    relative_path: str
+    record_id: str
+    parent_record_id: str | None
+    sha256: str
+    size: int
+    phase: str
+    created_at: str
+    updated_at: str
+
+
+_VALID_INTENT_PHASES = frozenset({"pending", "content_uploaded", "record_published"})
+
+
+class VersionPublishIntents:
+    """Durable journal for multi-step immutable version publication & resume."""
+
+    def __init__(self, state: SyncState, local_identity: str, remote_identity: str) -> None:
+        self.local_identity = validate_endpoint_identity(local_identity)
+        self.remote_identity = validate_endpoint_identity(remote_identity)
+        self._state = SyncState(str(state.database_path) + ".version-intents.sqlite3")
+        with closing(self._state._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS version_publish_intents (
+                        relative_path TEXT PRIMARY KEY,
+                        record_id TEXT NOT NULL,
+                        parent_record_id TEXT,
+                        sha256 TEXT NOT NULL,
+                        size INTEGER NOT NULL CHECK (size >= 0),
+                        phase TEXT NOT NULL CHECK (phase IN ('pending', 'content_uploaded', 'record_published')),
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    )"""
+                )
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+
+    def pending(self) -> dict[str, VersionPublishIntent]:
+        with closing(self._state._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._bind(conn)
+                rows = conn.execute(
+                    """SELECT relative_path, record_id, parent_record_id, sha256,
+                              size, phase, created_at, updated_at
+                       FROM version_publish_intents"""
+                ).fetchall()
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+        result: dict[str, VersionPublishIntent] = {}
+        for row in rows:
+            path = validate_relative_path(row[0])
+            record_id = validate_sha256(row[1])
+            parent = validate_sha256(row[2])
+            digest = validate_sha256(row[3])
+            size = int(row[4])
+            phase = str(row[5])
+            assert record_id is not None and digest is not None
+            if size < 0 or phase not in _VALID_INTENT_PHASES:
+                raise StateError("invalid version publish intent row")
+            result[path] = VersionPublishIntent(
+                relative_path=path,
+                record_id=record_id,
+                parent_record_id=parent,
+                sha256=digest,
+                size=size,
+                phase=phase,
+                created_at=str(row[6]),
+                updated_at=str(row[7]),
+            )
+        return result
+
+    def begin(
+        self,
+        *,
+        relative_path: str,
+        record_id: str,
+        parent_record_id: str | None,
+        sha256: str,
+        size: int,
+    ) -> None:
+        path = validate_relative_path(relative_path)
+        rec = validate_sha256(record_id)
+        parent = validate_sha256(parent_record_id)
+        digest = validate_sha256(sha256)
+        assert rec is not None and digest is not None
+        if isinstance(size, bool) or size < 0:
+            raise ValueError("intent size must be a non-negative integer")
+        now = _utc_now()
+        with closing(self._state._connect()) as conn:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                self._bind(conn)
+                conn.execute(
+                    """INSERT INTO version_publish_intents (
+                        relative_path, record_id, parent_record_id, sha256,
+                        size, phase, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+                    ON CONFLICT(relative_path) DO UPDATE SET
+                        record_id = excluded.record_id,
+                        parent_record_id = excluded.parent_record_id,
+                        sha256 = excluded.sha256,
+                        size = excluded.size,
+                        phase = 'pending',
+                        updated_at = excluded.updated_at""",
+                    (path, rec, parent, digest, size, now, now),
+                )
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+
+    def mark_phase(self, relative_path: str, record_id: str, phase: str) -> None:
+        if phase not in _VALID_INTENT_PHASES:
+            raise ValueError("unsupported publish intent phase")
+        path = validate_relative_path(relative_path)
+        rec = validate_sha256(record_id)
+        assert rec is not None
+        with closing(self._state._connect()) as conn:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                self._bind(conn)
+                conn.execute(
+                    """UPDATE version_publish_intents
+                       SET phase = ?, updated_at = ?
+                       WHERE relative_path = ? AND record_id = ?""",
+                    (phase, _utc_now(), path, rec),
+                )
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+
+    def clear(self, relative_path: str, record_id: str) -> None:
+        path = validate_relative_path(relative_path)
+        rec = validate_sha256(record_id)
+        assert rec is not None
+        with closing(self._state._connect()) as conn:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                self._bind(conn)
+                conn.execute(
+                    "DELETE FROM version_publish_intents WHERE relative_path = ? AND record_id = ?",
+                    (path, rec),
+                )
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+
+    def _bind(self, conn: sqlite3.Connection) -> None:
+        SyncState._bind_endpoint(conn, "local_identity", self.local_identity)
+        SyncState._bind_endpoint(conn, "remote_identity", self.remote_identity)

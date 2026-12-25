@@ -1,10 +1,10 @@
 # AnyShare native macOS File Provider prototype
 
-This directory contains a macOS-only File Provider prototype using Apple's replicated File Provider API with a distinct synthetic domain and small nested fixtures. It does not contain AnyShare transport code, credentials, production paths, or production-domain IDs.
+This directory contains the macOS native File Provider implementation used by the on-demand and versioned sync acceptance tracks. It uses Apple's replicated File Provider API with a synthetic fixture domain and a separate versioned-live domain backed by the repository's loopback catalog bridge. It does not contain AnyShare transport code, credentials, production paths, or production-domain IDs.
 
 ## Built surface
 
-- `AnyShareNativeMacPrototype.app`: host app that registers the synthetic domain only after an explicit button press and opens the resulting user-visible location in Finder.
+- `AnyShareNativeMacPrototype.app`: host app that registers the synthetic and versioned-live File Provider domains after explicit button presses, refreshes metadata, runs the synthetic eviction test, and exposes `Remove Versioned Domain (Safe Preflight)`.
 - `AnyShareNativeMacFileProvider.appex`: replicated `NSFileProviderReplicatedExtension`.
 - Synthetic domain identifier: `com.reedrodliu.anyshare.native-macos.synthetic-test`.
 - Synthetic fixtures:
@@ -38,13 +38,26 @@ Relevant Apple documentation:
 - [NSFileProviderManager.requestDownloadForItem(withIdentifier:requestedRange:completionHandler:)](https://developer.apple.com/documentation/fileprovider/nsfileprovidermanager/requestdownloadforitem%28withidentifier%3Arequestedrange%3Acompletionhandler%3A%29)
 - [App Extension Programming Guide: Creating an App Extension](https://developer.apple.com/library/archive/documentation/General/Conceptual/ExtensibilityPG/ExtensionCreation.html)
 
-`NSFileProviderContentPolicy.downloadEagerlyAndKeepDownloaded` is Apple's provider-facing policy for an item: download eagerly, keep remote updates downloading, and prevent eviction. Finder's visible pin state and the diagnostic field `isKeepDownloaded`, observed through `fileproviderctl evaluate`, are system-side state. The diagnostic field is not declared in the public `NSFileProviderItem` SDK, so it is distinct from the provider's public content policy. The SDK does not establish that `isKeepDownloaded` must be `1` whenever the provider reports content policy `3`; that relationship remains unresolved without an Apple primary source or native acceptance evidence.
+## Versioned sync surface
+
+- Versioned domain identifier: `com.reedrodliu.anyshare.native-macos.versioned-live`.
+- `scripts/macos_versioned_gui_helper.py` provides a localhost-only bridge (`127.0.0.1:18743` by default) with `/health`, `/catalog`, `/blob/<record-id>`, `POST /publish`, and `/diagnostics`.
+- The extension enumerates versioned catalog metadata only; `fetchContents` downloads bytes from the bridge only on demand, and item identifiers are derived from immutable version record IDs.
+- When a remote path gets a new version record, the extension publishes the new item and deletes superseded item identifiers so stale local copies (including hydrated ghost copies) are removed by File Provider.
+- The host app accepts `anyshare-native://refresh` to request the same versioned root and working-set re-enumeration as the Refresh button, and `anyshare-native://evict?id=<itemIdentifier>` to request eviction through `NSFileProviderManager.evictItem` for scripted acceptance. These URLs do not register or remove domains and do not change keep-downloaded preferences.
+- `NSFileProviderContentPolicy.downloadEagerlyAndKeepDownloaded` is Apple's provider-facing policy for an item: download eagerly, keep remote updates downloading, and prevent eviction. Finder's visible pin state and the diagnostic field `isKeepDownloaded`, observed through `fileproviderctl evaluate`, are system-side state. The diagnostic field is not declared in the public `NSFileProviderItem` SDK, so it is distinct from the provider's public content policy. The SDK does not establish that `isKeepDownloaded` must be `1` whenever the provider reports content policy `3`; that relationship remains unresolved without an Apple primary source or native acceptance evidence.
 
 ## Offline verification
 
 ```sh
 env CLANG_MODULE_CACHE_PATH="$PWD/macOS/AnyShareNativeMac/.build/module-cache" \
   SWIFTPM_MODULECACHE_OVERRIDE="$PWD/macOS/AnyShareNativeMac/.build/module-cache" \
+  swift test --disable-sandbox \
+  --package-path macOS/AnyShareNativeMac \
+  --scratch-path "$PWD/macOS/AnyShareNativeMac/.build"
+
+# If the repository virtualenv is not at <repo>/.venv, point the Swift integration test at an interpreter with requests installed:
+env ANYSHARE_TEST_PYTHON="/path/to/python-with-requests" \
   swift test --disable-sandbox \
   --package-path macOS/AnyShareNativeMac \
   --scratch-path "$PWD/macOS/AnyShareNativeMac/.build"
@@ -83,3 +96,102 @@ Host app restart, Finder re-entry into the synthetic directory, and a pinned-fil
 On 2026-12-04, a second user-disconnected offline read succeeded. Independent HTTPS checks against Apple and Microsoft both failed while IPv4 and IPv6 default routes remained present. The file reported 8 blocks before and after the read, and its SHA256 matched the existing value. This observation does not independently prove that every network path was down.
 
 A blank icon remains under investigation.
+
+## Install, upgrade, and safe uninstall (macOS only)
+
+### Domain removal support
+
+`DomainRegistrationService` now supports explicit unregistration in addition to registration:
+
+- `FileProviderDomainClient.removeDomain(_:completionHandler:)` wraps `NSFileProviderManager.remove(_:completionHandler:)`.
+- `DomainRegistrationService.ensureUnregistered` / `removeDomain` remove the configured domain if present and report `removed`, `alreadyUnregistered`, or `failed`.
+- Existing `ensureRegistered` behavior and tests are unchanged.
+
+### Safe removal preflight for the versioned-live domain
+
+Versioned removal is guarded by `VersionedDomainRemovalController` and `VersionedDomainRemovalAssessment`:
+
+- A diagnostic provider supplies `VersionedDomainRemovalDiagnostics`.
+- Removal is `safe` only when the bridge is reachable and there are no pending temporary save files, pending publish intents, unresolved conflicts, or local-only modifications.
+- If diagnostics are unavailable or the bridge is unreachable, removal is `unavailable` and blocked rather than assumed clean.
+- If risky local state exists, removal is `blocked` with reasons and the service is not called.
+- Only an explicit `confirmed: true` call performs `DomainRegistrationService.removeDomain`; otherwise the result is `confirmationRequired`.
+- The UI exposes "Remove Versioned Domain (Safe Preflight)" and confirms before removal. Removal unregisters the domain only; it does not delete user files.
+
+The host app defaults to `LoopbackVersionedDiagnosticsProvider` (`http://127.0.0.1:18743/diagnostics`). If the bridge is unreachable, malformed, or reports any risk, removal stays blocked (`unavailable`/`blocked`). Fail-closed behavior is covered by unit tests.
+
+### Build
+
+Unsigned offline verification build:
+
+```sh
+macOS/AnyShareNativeMac/scripts/build_macos_app.sh
+```
+
+Signed Debug build for installing and exercising the File Provider extension (requires a Personal Team / Apple Development identity):
+
+```sh
+macOS/AnyShareNativeMac/scripts/build_macos_app.sh --debug --signed --team <TEAM_ID> --derived-data <DERIVED_DATA_PATH>
+```
+
+Unsigned manual equivalent:
+
+```sh
+# If the repository virtualenv is not at <repo>/.venv, point the Swift integration test at an interpreter with requests installed:
+env ANYSHARE_TEST_PYTHON="/path/to/python-with-requests" \
+  swift test --disable-sandbox \
+  --package-path macOS/AnyShareNativeMac \
+  --scratch-path "$PWD/macOS/AnyShareNativeMac/.build"
+
+xcodebuild \
+  -project macOS/AnyShareNativeMac/AnyShareNativeMacPrototype.xcodeproj \
+  -scheme AnyShareNativeMacPrototype \
+  -configuration Release \
+  -derivedDataPath "$PWD/macOS/AnyShareNativeMac/DerivedData" \
+  -destination 'platform=macOS,arch=arm64' \
+  CODE_SIGNING_ALLOWED=NO \
+  build
+```
+
+Expected artifacts:
+
+- `DerivedData/Build/Products/Release/AnyShareNativeMacPrototype.app`
+- `DerivedData/Build/Products/Release/AnyShareNativeMacPrototype.app/Contents/PlugIns/AnyShareNativeMacFileProvider.appex`
+
+### Install / upgrade
+
+Dry run by default:
+
+```sh
+macOS/AnyShareNativeMac/scripts/install_macos_app.sh --derived-data <DERIVED_DATA_PATH> --config Debug
+macOS/AnyShareNativeMac/scripts/install_macos_app.sh --derived-data <DERIVED_DATA_PATH> --config Debug --apply
+```
+
+The script requires a valid signature (unless `--allow-unsigned` is passed for a fixture), stops a running app instance before replacement, backs up any existing bundle as `AnyShareNativeMacPrototype.app.backup.<timestamp>`, refreshes LaunchServices and PlugInKit registration, and verifies the installed signature/version. Upgrade preserves File Provider domain registration and user preferences; it does not reset domains.
+
+### Uninstall
+
+The host app's `Remove Versioned Domain (Safe Preflight)` action calls the helper's `/diagnostics` endpoint through `LoopbackVersionedDiagnosticsProvider`. Removal is `safe` only when the bridge is reachable and the helper reports no pending temporary save files, pending publish intents, unresolved conflicts, or local-only modifications. Unavailable diagnostics fail closed and block removal. Only an explicit confirmation removes the File Provider domain.
+
+After the host has successfully removed the versioned domain, remove the app bundle:
+
+```sh
+macOS/AnyShareNativeMac/scripts/uninstall_macos_app.sh --confirm-safe --domain-removed --apply
+```
+
+Without `--domain-removed`, the script queries `/diagnostics` and refuses unless the same safe preflight passes. The script stops the app, unregisters the extension, removes only the app bundle and app preferences, and prints the preserved group-container path. User files are not deleted. Do not run it without `--confirm-safe` and a successful preflight.
+
+### State and acceptance locations
+
+- Synthetic domain: `com.reedrodliu.anyshare.native-macos.synthetic-test`
+- Versioned domain: `com.reedrodliu.anyshare.native-macos.versioned-live`
+- App bundle (default install): `/Applications/AnyShareNativeMacPrototype.app`
+- Build output: `macOS/AnyShareNativeMac/DerivedData/Build/Products/Release/`
+- Versioned bridge: `http://127.0.0.1:18743` (`/health`, `/catalog`, `/blob/<record>`, `POST /publish`, `/diagnostics`)
+- Extension preferences: app group container under `File Provider Storage/Preferences`
+
+### Known limits
+
+- Safe removal diagnostics inspect persisted File Provider storage, local-root files, state databases, and pending temp-save files. They cannot prove the extension has no in-flight memory operation; the host blocks removal if the bridge or any diagnostic source is unavailable.
+- Unsigned local builds use `CODE_SIGNING_ALLOWED=NO` and cannot load the embedded File Provider extension reliably; use a signed build for Finder/domain acceptance.
+- Windows is out of scope for this macOS directory.

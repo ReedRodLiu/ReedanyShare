@@ -836,7 +836,176 @@ std::string Sha256Hex(const std::vector<std::uint8_t>& data) {
     return stream.str();
 }
 
+std::vector<VersionCatalogNode> BuildNodesForEntries(
+    const std::vector<VersionCatalogEntry>& entries) {
+    std::map<std::wstring, bool> directory_set;
+    for (const auto& entry : entries) {
+        std::vector<std::wstring> parts;
+        std::wstring current;
+        for (wchar_t ch : entry.relative_path) {
+            if (ch == L'/') {
+                parts.push_back(current);
+                current.clear();
+            } else {
+                current.push_back(ch);
+            }
+        }
+        parts.push_back(current);
+        std::wstring prefix;
+        for (std::size_t i = 0; i + 1 < parts.size(); ++i) {
+            if (i != 0) {
+                prefix += L"/";
+            }
+            prefix += parts[i];
+            directory_set[prefix] = true;
+        }
+    }
+
+    std::vector<VersionCatalogNode> nodes;
+    for (const auto& [directory, _] : directory_set) {
+        (void)_;
+        VersionCatalogNode node;
+        node.kind = VersionCatalogNodeKind::Directory;
+        node.relative_path = directory;
+        node.identity = EncodeIdentity(
+            std::wstring(kIdentityPrefix) + L"dir|" + directory);
+        nodes.push_back(std::move(node));
+    }
+    for (const auto& entry : entries) {
+        VersionCatalogNode node;
+        node.kind = VersionCatalogNodeKind::File;
+        node.relative_path = entry.relative_path;
+        node.entry = entry;
+        node.identity = EncodeIdentity(
+            BuildVersionedFileIdentityText(entry.record_id, entry.relative_path));
+        nodes.push_back(std::move(node));
+    }
+
+    std::sort(nodes.begin(), nodes.end(), [](const auto& left, const auto& right) {
+        return left.relative_path < right.relative_path;
+    });
+    return nodes;
+}
+
 }  // namespace
+
+bool IsTempSavePath(const std::wstring& relative_path) {
+    std::wstring normalized;
+    normalized.reserve(relative_path.size());
+    for (wchar_t ch : relative_path) {
+        normalized.push_back(ch == L'\\' ? L'/' : ch);
+    }
+
+    std::vector<std::wstring> parts;
+    std::wstring current;
+    for (wchar_t ch : normalized) {
+        if (ch == L'/') {
+            if (!current.empty()) {
+                parts.push_back(std::move(current));
+                current.clear();
+            }
+        } else {
+            current.push_back(ch);
+        }
+    }
+    if (!current.empty()) {
+        parts.push_back(std::move(current));
+    }
+    if (parts.empty()) {
+        return true;
+    }
+
+    static const std::set<std::wstring> kTempSegmentNames = {
+        L".DS_Store", L".Spotlight-V100", L".fseventsd", L".Trashes",
+        L"Thumbs.db", L"desktop.ini",
+    };
+    for (const auto& part : parts) {
+        if (kTempSegmentNames.count(part) != 0) {
+            return true;
+        }
+        if (part.rfind(L"._", 0) == 0 || part.rfind(L"~$", 0) == 0 ||
+            part.rfind(L".as-", 0) == 0) {
+            return true;
+        }
+        if (part.find(L".sb-") != std::wstring::npos) {
+            return true;
+        }
+    }
+
+    const std::wstring& name = parts.back();
+    if (!name.empty() && name.back() == L'~') {
+        return true;
+    }
+    std::wstring lowered = name;
+    for (wchar_t& ch : lowered) {
+        ch = static_cast<wchar_t>(std::towlower(ch));
+    }
+    static const std::vector<std::wstring> kTempSuffixes = {
+        L".tmp", L".temp", L".part", L".partial", L".swp",
+        L".swx", L".swpx", L".bak", L".crdownload",
+    };
+    for (const auto& suffix : kTempSuffixes) {
+        if (lowered.size() >= suffix.size() &&
+            lowered.compare(lowered.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            return true;
+        }
+    }
+    if (lowered.rfind(L"~wrl", 0) == 0 &&
+        lowered.size() >= 4 &&
+        lowered.compare(lowered.size() - 4, 4, L".tmp") == 0) {
+        return true;
+    }
+    return false;
+}
+
+VersionCatalogEntry ParsePublishedVersionRecord(std::string_view json_utf8) {
+    JsonParser parser(json_utf8);
+    const JsonValue root = parser.Parse();
+    RequireExactKeys(
+        root,
+        {"record_id", "relative_path", "parent_record_id", "sha256", "size",
+         "record_name", "content_name"});
+
+    const std::string record_id =
+        RequireSha256(RequireObjectField(root, "record_id"));
+    const JsonValue& relative_path_json = RequireObjectField(root, "relative_path");
+    if (relative_path_json.type != JsonValue::Type::String) {
+        throw std::invalid_argument("relative_path must be a string");
+    }
+    const std::wstring relative_path = ValidateRelativePath(relative_path_json.string_value);
+    const std::optional<std::string> parent_record_id =
+        RequireOptionalSha256(RequireObjectField(root, "parent_record_id"));
+    const std::string sha256 = RequireSha256(RequireObjectField(root, "sha256"));
+    const std::uint64_t size =
+        RequireNonNegativeInteger(RequireObjectField(root, "size"));
+
+    const JsonValue& record_name_json = RequireObjectField(root, "record_name");
+    if (record_name_json.type != JsonValue::Type::String) {
+        throw std::invalid_argument("record_name must be a string");
+    }
+    const JsonValue& content_name_json = RequireObjectField(root, "content_name");
+    if (content_name_json.type != JsonValue::Type::String) {
+        throw std::invalid_argument("content_name must be a string");
+    }
+    const std::string& record_name = record_name_json.string_value;
+    const std::string& content_name = content_name_json.string_value;
+    if (record_name != record_id + ".json") {
+        throw std::invalid_argument("version record_name does not match record_id");
+    }
+    if (content_name != record_id + ".data") {
+        throw std::invalid_argument("version content_name does not match record_id");
+    }
+
+    return VersionCatalogEntry{
+        record_id,
+        relative_path,
+        parent_record_id,
+        sha256,
+        size,
+        record_name,
+        content_name,
+    };
+}
 
 VersionCatalog VersionCatalog::Parse(std::string_view json_utf8) {
     JsonParser parser(json_utf8);
@@ -861,7 +1030,6 @@ VersionCatalog VersionCatalog::Parse(std::string_view json_utf8) {
     VersionCatalog catalog;
     std::set<std::wstring> seen_paths;
     std::set<std::string> seen_record_ids;
-    std::map<std::wstring, bool> directory_set;
 
     for (const auto& item : entries_json.array_value) {
         RequireExactKeys(
@@ -918,26 +1086,6 @@ VersionCatalog VersionCatalog::Parse(std::string_view json_utf8) {
             content_name,
         };
         catalog.entries_.push_back(entry);
-
-        std::vector<std::wstring> parts;
-        std::wstring current;
-        for (wchar_t ch : relative_path) {
-            if (ch == L'/') {
-                parts.push_back(current);
-                current.clear();
-            } else {
-                current.push_back(ch);
-            }
-        }
-        parts.push_back(current);
-        std::wstring prefix;
-        for (std::size_t i = 0; i + 1 < parts.size(); ++i) {
-            if (i != 0) {
-                prefix += L"/";
-            }
-            prefix += parts[i];
-            directory_set[prefix] = true;
-        }
     }
 
     // Case-insensitive collision check across entries and conflicts.
@@ -979,41 +1127,36 @@ VersionCatalog VersionCatalog::Parse(std::string_view json_utf8) {
         catalog.conflicts_.push_back(VersionCatalogConflict{conflict_path, heads});
     }
 
-    // Build nodes: directories first? Sort all by relative path string.
-    std::vector<VersionCatalogNode> nodes;
-    for (const auto& [directory, _] : directory_set) {
-        (void)_;
-        VersionCatalogNode node;
-        node.kind = VersionCatalogNodeKind::Directory;
-        node.relative_path = directory;
-        node.identity = EncodeIdentity(
-            std::wstring(kIdentityPrefix) + L"dir|" + directory);
-        nodes.push_back(node);
-    }
-    for (const auto& entry : catalog.entries_) {
-        VersionCatalogNode node;
-        node.kind = VersionCatalogNodeKind::File;
-        node.relative_path = entry.relative_path;
-        node.entry = entry;
-        node.identity = EncodeIdentity(
-            std::wstring(kIdentityPrefix) + L"file|" +
-            std::wstring(entry.record_id.begin(), entry.record_id.end()) +
-            L"|" + entry.relative_path);
-        nodes.push_back(node);
-    }
+    catalog.nodes_ = BuildNodesForEntries(catalog.entries_);
+    return catalog;
+}
 
-    for (auto& node : nodes) {
-        if (node.kind == VersionCatalogNodeKind::Directory) {
-            node.identity = EncodeIdentity(
-                std::wstring(kIdentityPrefix) + L"dir|" + node.relative_path);
+void VersionCatalog::UpsertEntry(const VersionCatalogEntry& entry) {
+    if (!IsLowerHex64(entry.record_id) || !IsLowerHex64(entry.sha256)) {
+        throw std::invalid_argument("published version record ids must be 64-hex");
+    }
+    if (entry.record_name != entry.record_id + ".json" ||
+        entry.content_name != entry.record_id + ".data") {
+        throw std::invalid_argument("published version names do not match record_id");
+    }
+    if (entry.parent_record_id.has_value() &&
+        !IsLowerHex64(*entry.parent_record_id)) {
+        throw std::invalid_argument("published parent_record_id must be 64-hex");
+    }
+    ValidateRelativePath(WideToUtf8(entry.relative_path));
+
+    bool replaced = false;
+    for (auto& existing : entries_) {
+        if (existing.relative_path == entry.relative_path) {
+            existing = entry;
+            replaced = true;
+            break;
         }
     }
-
-    std::sort(nodes.begin(), nodes.end(), [](const auto& left, const auto& right) {
-        return left.relative_path < right.relative_path;
-    });
-    catalog.nodes_ = std::move(nodes);
-    return catalog;
+    if (!replaced) {
+        entries_.push_back(entry);
+    }
+    nodes_ = BuildNodesForEntries(entries_);
 }
 
 const std::vector<VersionCatalogNode>& VersionCatalog::nodes() const noexcept {
@@ -1061,6 +1204,10 @@ const std::vector<VersionCatalogEntry>& VersionCatalog::entries() const noexcept
 
 const std::vector<VersionCatalogConflict>& VersionCatalog::conflicts() const noexcept {
     return conflicts_;
+}
+
+std::string ComputeSha256Hex(const std::vector<std::uint8_t>& bytes) {
+    return Sha256Hex(bytes);
 }
 
 std::vector<std::uint8_t> VersionCatalog::VerifyAndReadRange(
@@ -1146,6 +1293,14 @@ std::vector<VersionedPlaceholderNode> BuildVersionedPlaceholderNodes(const Versi
         result.push_back(std::move(placeholder));
     }
     return result;
+}
+
+std::wstring BuildVersionedFileIdentityText(
+    const std::string& record_id,
+    const std::wstring& relative_path) {
+    return std::wstring(kIdentityPrefix) + L"file|" +
+           std::wstring(record_id.begin(), record_id.end()) +
+           L"|" + relative_path;
 }
 
 }  // namespace anyshare::native_windows

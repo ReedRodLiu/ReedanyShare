@@ -3,6 +3,7 @@ import SwiftUI
 @main
 struct AnyShareNativeMacPrototypeApp: App {
   @StateObject private var model = AppModel()
+  @State private var pendingVersionedDomainRemoval = false
 
   var body: some Scene {
     WindowGroup {
@@ -11,7 +12,7 @@ struct AnyShareNativeMacPrototypeApp: App {
           .font(.title2.bold())
 
         Text(
-          "This build uses only synthetic fixtures. It does not contact AnyShare or read credentials."
+          "The synthetic test domain uses local fixtures. The versioned live domain uses the loopback bridge on 127.0.0.1:18743."
         )
         .foregroundStyle(.secondary)
 
@@ -54,7 +55,7 @@ struct AnyShareNativeMacPrototypeApp: App {
 
         Divider()
 
-        Text("Versioned Live Domain (read-only loopback bridge)")
+        Text("Versioned Live Domain (loopback bridge)")
           .font(.headline)
         Text("Domain: com.reedrodliu.anyshare.native-macos.versioned-live")
           .font(.system(.caption, design: .monospaced))
@@ -69,6 +70,20 @@ struct AnyShareNativeMacPrototypeApp: App {
           Button("Refresh Versioned Metadata") {
             model.refreshVersionedDomain()
           }
+          Button("Remove Versioned Domain (Safe Preflight)") {
+            model.assessVersionedDomainRemoval { decision in
+              Task { @MainActor in
+                switch decision {
+                case .safe:
+                  pendingVersionedDomainRemoval = true
+                case .blocked(let reasons):
+                  model.setStatus("Versioned domain removal blocked: " + reasons.joined(separator: " "))
+                case .unavailable(let reason):
+                  model.setStatus("Versioned domain removal unavailable: " + reason)
+                }
+              }
+            }
+          }
         }
 
         Divider()
@@ -76,7 +91,7 @@ struct AnyShareNativeMacPrototypeApp: App {
         Text("Finder check")
           .font(.headline)
         Text(
-          "Open Documents/welcome.txt or Documents/Nested/sample.json. Use Keep Downloaded to pin a file, then Stop Keeping Downloaded to restore user-controlled eviction. The system's Remove Download action is available only after unpinning."
+          "Use Finder's Keep Downloaded / Stop Keeping Downloaded / Remove Download actions, or the host app's safe-preflight removal flow, to verify real File Provider behavior."
         )
         .fixedSize(horizontal: false, vertical: true)
 
@@ -84,6 +99,47 @@ struct AnyShareNativeMacPrototypeApp: App {
       }
       .padding(24)
       .frame(minWidth: 720, minHeight: 360)
+      .alert("Remove versioned live domain?", isPresented: $pendingVersionedDomainRemoval) {
+        Button("Cancel", role: .cancel) {}
+        Button("Remove", role: .destructive) {
+          model.removeVersionedDomainIfSafe(confirmed: true) { result in
+            Task { @MainActor in
+              switch result {
+              case .removed:
+                model.setStatus("Versioned domain removed after safe preflight.")
+              case .alreadyUnregistered:
+                model.setStatus("Versioned domain was already unregistered.")
+              case .blocked(let reasons):
+                model.setStatus("Versioned domain removal blocked: " + reasons.joined(separator: " "))
+              case .unavailable(let reason):
+                model.setStatus("Versioned domain removal unavailable: " + reason)
+              case .failed(let message):
+                model.setStatus("Versioned domain removal failed: " + message)
+              case .confirmationRequired:
+                model.setStatus("Versioned domain removal requires explicit confirmation.")
+              }
+            }
+          }
+        }
+      } message: {
+        Text("Preflight passed. This unregisters the versioned live File Provider domain and removes its local provider storage. Protected local changes block removal.")
+      }
+      .onOpenURL { url in
+        guard url.scheme == "anyshare-native" else { return }
+        switch url.host {
+        case "refresh":
+          model.refreshVersionedDomain()
+        case "evict":
+          let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+          if let identifier = components?.queryItems?.first(where: { $0.name == "id" })?.value {
+            model.evictVersionedItem(identifier: identifier)
+          } else {
+            model.setStatus("Versioned eviction requires an item identifier query parameter.")
+          }
+        default:
+          break
+        }
+      }
     }
   }
 }

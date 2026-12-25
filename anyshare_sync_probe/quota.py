@@ -19,11 +19,8 @@ from collections.abc import Mapping
 from functools import wraps
 from typing import Dict, Optional
 
-# The fixed reserve and end-of-round margin from ticket 03 (64 MiB).
 QUOTA_RESERVE_BYTES = 64 * 1024 * 1024
-# Numeric quota samples must be taken at least once per 15 minutes.
 QUOTA_MAX_PERIOD_SECONDS = 15.0 * 60.0
-# Match the evidence module's safe monotonic double range.
 MAX_SAFE_MONOTONIC_SECONDS = 1_000_000_000_000_000.0
 
 QUOTA_SAMPLE_ROLES = ("start", "before_send", "periodic", "end")
@@ -42,7 +39,6 @@ class QuotaValidationError(ValueError):
 
 
 def _validation_boundary(function):
-    """Keep malformed quota evidence from leaking implementation exceptions."""
 
     @wraps(function)
     def wrapped(*args, **kwargs):
@@ -57,7 +53,6 @@ def _validation_boundary(function):
 
 
 def _declared_budget(value: object) -> int:
-    """Require a non-negative integer storage budget declared for one round."""
 
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise QuotaValidationError("declared budget must be a non-negative integer")
@@ -65,7 +60,6 @@ def _declared_budget(value: object) -> int:
 
 
 def _quota_number(value: object, label: str):
-    """Require a finite, non-negative numeric quota byte value."""
 
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise QuotaValidationError(f"{label} must be a finite non-negative number")
@@ -79,7 +73,6 @@ def _quota_number(value: object, label: str):
 
 
 def _monotonic_time(value: object, position: int) -> float:
-    """Require a finite monotonic timestamp within the safe double range."""
 
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise QuotaValidationError(
@@ -99,7 +92,6 @@ def _monotonic_time(value: object, position: int) -> float:
 
 
 def _quota_sample(value: object, position: int) -> Dict[str, object]:
-    """Validate one exact-key quota sample and return normalized facts."""
 
     if not isinstance(value, Mapping):
         raise QuotaValidationError(f"quota sample {position} must be a mapping")

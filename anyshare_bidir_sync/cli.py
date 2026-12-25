@@ -31,12 +31,13 @@ from .config import (
 from .credentials import WindowsCredentialStore
 from .engine import SyncEngine
 from .filesystem import FilesystemEndpoint
-from .state import RemoteWriteIntents, SyncState
+from .state import RemoteWriteIntents, SyncState, VersionPublishIntents
 from .versioned import (
     VersionStore,
     VersionSyncEngine,
     build_version_catalog,
     fetch_verified_version,
+    format_version_diagnostics,
     publish_version_file,
 )
 
@@ -181,6 +182,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_credential_source(version_publish)
     version_publish.set_defaults(handler=_handle_version_publish)
+
+    version_status = commands.add_parser(
+        "version-status",
+        help="show credential-free versioned sync diagnostics (pending reconcile, conflicts)",
+    )
+    version_status.add_argument("--state-db", type=Path, required=True, help="versioned SQLite state path")
+    version_status.add_argument("--local-root", type=Path, required=True, help="local sync directory path")
+    version_status.add_argument("--local-identity", required=True, help="bound local endpoint identity")
+    version_status.add_argument("--remote-identity", required=True, help="bound remote endpoint identity")
+    version_status.set_defaults(handler=_handle_version_status)
 
     doctor = commands.add_parser("doctor", help="check configuration and local paths without contacting AnyShare")
     doctor.set_defaults(handler=_handle_doctor)
@@ -413,14 +424,31 @@ def _run_cycle(
         remote = AnyShareEndpoint(client, root_docid)
         if config.sync_mode == "versioned":
             state = SyncState(default_state_path(config.sync_mode))
+            intents = VersionPublishIntents(state, local.identity, remote.identity)
             result = VersionSyncEngine(
                 local, VersionStore(remote), state
-            ).sync_once()
+            ).sync_once(
+                preserve_conflicts=True,
+                isolate_failures=True,
+                intents=intents,
+            )
             counts = {
                 "published": len(result.published),
                 "downloaded": len(result.downloaded),
                 "unchanged": len(result.unchanged),
+                "reconciled": len(result.reconciled),
+                "conflicts": len(result.conflicts),
+                "failed": len(result.failed),
+                "pending": len(result.pending),
             }
+            for failed_path, error_name in result.failed:
+                _LOGGER.warning(
+                    "versioned sync file failed (path=%s error=%s); other files continue",
+                    failed_path,
+                    error_name,
+                )
+            for conflict_path in result.conflicts:
+                _LOGGER.warning("versioned sync conflict preserved (path=%s)", conflict_path)
         else:
             VersionStore(remote).assert_direct_mode_compatible()
             state = SyncState(default_state_path(config.sync_mode))
@@ -446,8 +474,6 @@ def _handle_sync(args: argparse.Namespace) -> int:
     interval = args.interval if args.interval is not None else config.poll_interval_seconds
     if isinstance(interval, bool) or not 2 <= interval <= 3600:
         raise ValueError("sync interval must be between 2 and 3600 seconds")
-    # Resolve credentials once for this process. A transient network failure
-    # must not trigger another hidden prompt every time the polling loop runs.
     password = _password(config, args)
     retry_delay = interval
     max_retry_delay = max(interval, _MAX_RETRY_DELAY_SECONDS)
@@ -579,6 +605,20 @@ def _handle_version_publish(args: argparse.Namespace) -> int:
         return 0
 
     return _with_client(config, args, action, root_docid=root_docid)
+
+
+def _handle_version_status(args: argparse.Namespace) -> int:
+    state = SyncState(args.state_db)
+    intents = VersionPublishIntents(state, args.local_identity, args.remote_identity)
+    conflict_root = Path(args.local_root) / ".anyshare-sync-conflicts"
+    copies: list[str] = []
+    if conflict_root.is_dir():
+        for candidate in conflict_root.rglob("*"):
+            if candidate.is_file():
+                copies.append(candidate.relative_to(args.local_root).as_posix())
+    report = format_version_diagnostics(intents=intents, conflict_copy_paths=copies)
+    print(json.dumps(report, ensure_ascii=False))
+    return 0
 
 
 def _handle_doctor(args: argparse.Namespace) -> int:

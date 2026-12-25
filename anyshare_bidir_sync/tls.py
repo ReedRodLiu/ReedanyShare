@@ -71,7 +71,6 @@ def _pinned_ssl_context(certificate_path: str | Path, expected_sha256: str) -> s
 
 
 class _ConnectToHTTPSConnection(HTTPSConnection):
-    """Connect to one IP while retaining the URL host for TLS and HTTP."""
 
     def __init__(self, *args, connect_to_host: str, **kwargs) -> None:
         self._connect_to_host = connect_to_host

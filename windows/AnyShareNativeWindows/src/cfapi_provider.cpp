@@ -4,6 +4,7 @@
 #include "synthetic_catalog.h"
 #include "versioned_bridge.h"
 #include "versioned_catalog.h"
+#include "versioned_resilience.h"
 
 #define WIN32_NO_STATUS
 #include <Windows.h>
@@ -27,12 +28,19 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <functional>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -60,6 +68,7 @@ constexpr LONGLONG kEndOfFile = -1;
 constexpr DWORD kPinPollMilliseconds = 250;
 constexpr DWORD kPinReapMilliseconds = 5000;
 constexpr int kPinOperationMaxAttempts = 3;
+constexpr DWORD kPublishPollMilliseconds = 250;
 
 #define ASNW_FIELD_SIZE(type, field) (sizeof((static_cast<type*>(nullptr))->field))
 #define ASNW_SIZE_OF_OP_PARAM(field) \
@@ -503,7 +512,9 @@ bool RunPinStateMonitorPaths(
     const std::filesystem::path& root,
     const std::vector<std::wstring>& file_relative_paths,
     const std::atomic_bool& stopping,
-    const HANDLE stop_event) {
+    const HANDLE stop_event,
+    const std::function<bool(const std::wstring&)>& can_dehydrate = {},
+    const std::function<std::vector<std::wstring>()>& refresh_paths = {}) {
     enum class PinAction {
         None,
         Hydrate,
@@ -571,7 +582,9 @@ bool RunPinStateMonitorPaths(
             return false;
         }
 
-        for (const auto& relative_path : file_relative_paths) {
+        const std::vector<std::wstring> active_paths =
+            refresh_paths ? refresh_paths() : file_relative_paths;
+        for (const auto& relative_path : active_paths) {
             const auto path = root / ReplaceRelativeSeparators(relative_path);
             const DWORD attributes = GetFileAttributesW(path.c_str());
             if (attributes == INVALID_FILE_ATTRIBUTES) {
@@ -588,6 +601,14 @@ bool RunPinStateMonitorPaths(
                     : unpinned && hydrated ? PinAction::Dehydrate : PinAction::None;
             if (desired_action == PinAction::None) {
                 request_states.erase(path.wstring());
+                continue;
+            }
+
+            if (desired_action == PinAction::Dehydrate && can_dehydrate &&
+                !can_dehydrate(relative_path)) {
+                request_states.erase(path.wstring());
+                std::wcout << L"Skipped dehydration (unsynced/protected): "
+                           << relative_path << L'\n' << std::flush;
                 continue;
             }
 
@@ -1090,15 +1111,61 @@ public:
             std::filesystem::create_directories(root_);
             RequireNtfs(root_);
 
-            catalog_ = bridge_.FetchCatalog();
+            const std::filesystem::path cache_path =
+                ResolveVersionedCatalogCachePath(config_);
+            std::string catalog_payload;
+            bool using_cached_catalog = false;
+            try {
+                catalog_ = bridge_.FetchCatalog(&catalog_payload);
+                std::string cache_error;
+                if (!SaveCatalogCacheAtomic(cache_path, catalog_payload, &cache_error)) {
+                    LogPublishFailure(L"catalog-cache", L"<remote>", cache_error.c_str());
+                }
+            } catch (const std::exception& remote_error) {
+                const CatalogCacheLoadResult cached = LoadCatalogCache(cache_path);
+                LogPublishFailure(L"catalog-fetch", L"<remote>", remote_error.what());
+                if (!cached.found) {
+                    throw std::runtime_error(
+                        std::string("Remote catalog unavailable and no offline cache exists: ") +
+                        remote_error.what());
+                }
+                if (!cached.valid) {
+                    throw std::runtime_error(
+                        std::string("Remote catalog unavailable and offline cache is invalid: ") +
+                        cached.error);
+                }
+                catalog_ = VersionCatalog::Parse(cached.payload);
+                using_cached_catalog = true;
+                std::wcout << L"Versioned catalog loaded from offline cache\n" << std::flush;
+            }
             std::wcout << L"Versioned catalog: " << catalog_.nodes().size()
                        << L" nodes, " << catalog_.entries().size()
                        << L" entries, " << catalog_.conflicts().size()
                        << L" conflicts\n" << std::flush;
+            {
+                std::lock_guard<std::mutex> lock(catalog_mutex_);
+                unsynced_paths_.clear();
+                for (const auto& conflict : catalog_.conflicts()) {
+                    unsynced_paths_.insert(conflict.relative_path);
+                }
+                const auto persisted_paths =
+                    LoadUnsyncedPaths(ResolveVersionedUnsyncedStatePath(config_));
+                unsynced_paths_.insert(persisted_paths.begin(), persisted_paths.end());
+            }
+            PersistUnsyncedPaths();
+            if (using_cached_catalog) {
+                std::wcout << L"Versioned provider is running in offline mode; "
+                           << L"will reconcile when connectivity returns.\n" << std::flush;
+            }
 
             RegisterSyncRoot();
             ConnectCallbacks();
             CreateVersionedPlaceholders();
+            try {
+                MaterializeVersionedConflicts();
+            } catch (const std::exception& error) {
+                LogPublishFailure(L"conflict-materialize", L"<sync-root>", error.what());
+            }
 
             stopping_ = false;
             stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -1106,9 +1173,17 @@ public:
                 throw std::runtime_error("Could not create the versioned stop event");
             }
             monitor_thread_ = std::thread(&VersionedProviderRuntime::MonitorPinState, this);
+            publish_thread_ = std::thread(&VersionedProviderRuntime::RunVersionedPublishMonitor, this);
+            refresh_thread_ = std::thread(&VersionedProviderRuntime::RunVersionedCatalogRefreshMonitor, this);
 
             WaitForSingleObject(stop_event_, INFINITE);
             RequestStop();
+            if (refresh_thread_.joinable()) {
+                refresh_thread_.join();
+            }
+            if (publish_thread_.joinable()) {
+                publish_thread_.join();
+            }
             if (monitor_thread_.joinable()) {
                 monitor_thread_.join();
             }
@@ -1133,6 +1208,15 @@ public:
         }
 
         stopping_ = true;
+        if (stop_event_ != nullptr) {
+            SetEvent(stop_event_);
+        }
+        if (refresh_thread_.joinable()) {
+            refresh_thread_.join();
+        }
+        if (publish_thread_.joinable()) {
+            publish_thread_.join();
+        }
         if (monitor_thread_.joinable()) {
             monitor_thread_.join();
         }
@@ -1170,15 +1254,22 @@ private:
     }
 
     void MonitorPinState() {
-        std::vector<std::wstring> file_relative_paths;
-        for (const auto& entry : catalog_.entries()) {
-            file_relative_paths.push_back(entry.relative_path);
-        }
         pin_monitor_reaped_ = RunPinStateMonitorPaths(
             root_,
-            file_relative_paths,
+            {},
             stopping_,
-            stop_event_);
+            stop_event_,
+            [this](const std::wstring& relative_path) {
+                return CanDehydrate(relative_path);
+            },
+            [this]() {
+                std::vector<std::wstring> paths;
+                std::lock_guard<std::mutex> lock(catalog_mutex_);
+                for (const auto& entry : catalog_.entries()) {
+                    paths.push_back(entry.relative_path);
+                }
+                return paths;
+            });
         if (!pin_monitor_reaped_) {
             if (!SetEvent(stop_event_)) {
                 std::wcerr << L"Could not wake the versioned provider after the pin monitor stopped unexpectedly: "
@@ -1258,59 +1349,971 @@ private:
         const auto placeholders = BuildVersionedPlaceholderNodes(catalog_);
         for (const auto& placeholder : placeholders) {
             const std::wstring normalized = ReplaceRelativeSeparators(placeholder.relative_path);
-            const auto separator = normalized.find_last_of(L'\\');
-            const std::wstring parent_relative =
-                separator == std::wstring::npos ? std::wstring{} : normalized.substr(0, separator);
-            const std::wstring file_name =
-                separator == std::wstring::npos ? normalized : normalized.substr(separator + 1);
-            const auto parent = root_ / parent_relative;
-            const auto full_path = root_ / normalized;
+            try {
+                const auto separator = normalized.find_last_of(L'\\');
+                const std::wstring parent_relative =
+                    separator == std::wstring::npos ? std::wstring{} : normalized.substr(0, separator);
+                const std::wstring file_name =
+                    separator == std::wstring::npos ? normalized : normalized.substr(separator + 1);
+                const auto parent = root_ / parent_relative;
+                const auto full_path = root_ / normalized;
 
-            std::filesystem::create_directories(parent);
-            if (PathExists(full_path)) {
-                if (!PlaceholderIdentityMatches(full_path, placeholder.identity)) {
-                    throw std::runtime_error("An existing versioned placeholder is not the expected identity");
+                std::filesystem::create_directories(parent);
+                const ExistingPlaceholderAction action =
+                    ClassifyExistingVersionedPlaceholder(
+                        PathExists(full_path),
+                        PathExists(full_path) &&
+                            PlaceholderIdentityMatches(full_path, placeholder.identity));
+                if (action == ExistingPlaceholderAction::KeepExisting) {
+                    continue;
                 }
+                if (action == ExistingPlaceholderAction::IsolateIdentityMismatch) {
+                    throw std::runtime_error(
+                        "An existing versioned placeholder is not the expected identity");
+                }
+
+                const LARGE_INTEGER timestamp = SyntheticFileTime();
+                CF_PLACEHOLDER_CREATE_INFO entry{};
+                entry.RelativeFileName = file_name.c_str();
+                entry.FsMetadata.BasicInfo.FileAttributes =
+                    placeholder.kind == VersionCatalogNodeKind::Directory
+                        ? FILE_ATTRIBUTE_DIRECTORY
+                        : FILE_ATTRIBUTE_ARCHIVE;
+                entry.FsMetadata.BasicInfo.CreationTime = timestamp;
+                entry.FsMetadata.BasicInfo.LastAccessTime = timestamp;
+                entry.FsMetadata.BasicInfo.LastWriteTime = timestamp;
+                entry.FsMetadata.BasicInfo.ChangeTime = timestamp;
+                entry.FsMetadata.FileSize = LargeInteger(
+                    placeholder.kind == VersionCatalogNodeKind::Directory
+                        ? 0
+                        : static_cast<LONGLONG>(placeholder.size));
+                entry.FileIdentity = const_cast<std::uint8_t*>(placeholder.identity.data());
+                entry.FileIdentityLength = static_cast<DWORD>(placeholder.identity.size());
+                entry.Flags = CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC;
+                if (placeholder.kind == VersionCatalogNodeKind::Directory) {
+                    entry.Flags = static_cast<CF_PLACEHOLDER_CREATE_FLAGS>(
+                        entry.Flags | CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION);
+                }
+
+                DWORD processed = 0;
+                const HRESULT result = CfCreatePlaceholders(
+                    parent.c_str(),
+                    &entry,
+                    1,
+                    CF_CREATE_FLAG_STOP_ON_ERROR,
+                    &processed);
+                if (FAILED(result) || processed != 1 || FAILED(entry.Result)) {
+                    throw std::runtime_error(
+                        "Could not create a versioned Cloud Files placeholder: hresult=" +
+                        std::to_string(static_cast<unsigned long>(result)) +
+                        " entry_hresult=" +
+                        std::to_string(static_cast<unsigned long>(entry.Result)));
+                }
+                if (!PlaceholderIdentityMatches(full_path, placeholder.identity)) {
+                    throw std::runtime_error(
+                        "A newly created versioned placeholder could not be verified");
+                }
+                std::wcout << L"Visible versioned placeholder: " << normalized << L'\n' << std::flush;
+            } catch (const std::exception& error) {
+                {
+                    std::lock_guard<std::mutex> lock(catalog_mutex_);
+                    unsynced_paths_.insert(placeholder.relative_path);
+                }
+                LogPublishFailure(L"placeholder", placeholder.relative_path, error.what());
+            } catch (...) {
+                {
+                    std::lock_guard<std::mutex> lock(catalog_mutex_);
+                    unsynced_paths_.insert(placeholder.relative_path);
+                }
+                LogPublishFailure(L"placeholder", placeholder.relative_path, "unknown exception");
+            }
+        }
+        PersistUnsyncedPaths();
+    }
+
+    struct LocalFileSignature {
+        std::uint64_t size = 0;
+        std::uint64_t last_write_time = 0;
+
+        bool operator==(const LocalFileSignature& other) const {
+            return size == other.size && last_write_time == other.last_write_time;
+        }
+        bool operator!=(const LocalFileSignature& other) const {
+            return !(*this == other);
+        }
+    };
+
+    static std::vector<std::uint8_t> ReadHydratedLocalFile(
+        const std::filesystem::path& path) {
+        WIN32_FILE_ATTRIBUTE_DATA attributes{};
+        if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attributes)) {
+            throw std::runtime_error(
+                "Could not query local file attributes: win32=" +
+                std::to_string(GetLastError()));
+        }
+        if ((attributes.dwFileAttributes & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0) {
+            throw std::runtime_error("Refusing to read an online-only placeholder");
+        }
+
+        UniqueHandle handle(CreateFileW(
+            path.c_str(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_NO_RECALL | FILE_FLAG_SEQUENTIAL_SCAN,
+            nullptr));
+        if (!handle.valid()) {
+            throw std::runtime_error(
+                "Could not open hydrated local file: win32=" +
+                std::to_string(GetLastError()));
+        }
+
+        LARGE_INTEGER file_size{};
+        if (!GetFileSizeEx(handle.get(), &file_size) || file_size.QuadPart < 0) {
+            throw std::runtime_error(
+                "Could not size hydrated local file: win32=" +
+                std::to_string(GetLastError()));
+        }
+        const auto expected_size = static_cast<std::uint64_t>(file_size.QuadPart);
+        if (expected_size > static_cast<std::uint64_t>(
+                               std::numeric_limits<std::size_t>::max())) {
+            throw std::runtime_error("Hydrated local file is too large");
+        }
+
+        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(expected_size));
+        std::size_t offset = 0;
+        while (offset < bytes.size()) {
+            const DWORD chunk = static_cast<DWORD>(
+                std::min<std::size_t>(bytes.size() - offset, 1024 * 1024));
+            DWORD read = 0;
+            if (!ReadFile(handle.get(), bytes.data() + offset, chunk, &read, nullptr)) {
+                throw std::runtime_error(
+                    "Could not read hydrated local file: win32=" +
+                    std::to_string(GetLastError()));
+            }
+            if (read == 0) {
+                throw std::runtime_error("Hydrated local file ended before its declared size");
+            }
+            offset += read;
+        }
+        return bytes;
+    }
+
+    std::map<std::wstring, LocalFileSignature> ScanHydratedLocalFiles() const {
+        std::map<std::wstring, LocalFileSignature> signatures;
+        std::error_code error;
+        std::filesystem::recursive_directory_iterator iterator(
+            root_,
+            std::filesystem::directory_options::skip_permission_denied,
+            error);
+        if (error) {
+            throw std::runtime_error(
+                "Could not enumerate versioned sync root: " + error.message());
+        }
+        const std::filesystem::recursive_directory_iterator end;
+        while (iterator != end) {
+            const auto entry_path = iterator->path();
+            WIN32_FILE_ATTRIBUTE_DATA attributes{};
+            if (GetFileAttributesExW(
+                    entry_path.c_str(),
+                    GetFileExInfoStandard,
+                    &attributes)) {
+                if ((attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                    const auto relative = entry_path.lexically_relative(root_);
+                    const std::wstring normalized = relative.generic_wstring();
+                    if (!normalized.empty() && normalized != L"." &&
+                        normalized.rfind(L"../", 0) != 0 && normalized != L".." &&
+                        !IsReservedConflictPath(normalized) &&
+                        !IsTempSavePath(normalized) &&
+                        (attributes.dwFileAttributes &
+                         FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) == 0) {
+                        LocalFileSignature signature;
+                        signature.size =
+                            (static_cast<std::uint64_t>(attributes.nFileSizeHigh) << 32) |
+                            static_cast<std::uint64_t>(attributes.nFileSizeLow);
+                        signature.last_write_time =
+                            (static_cast<std::uint64_t>(attributes.ftLastWriteTime.dwHighDateTime)
+                             << 32) |
+                            static_cast<std::uint64_t>(
+                                attributes.ftLastWriteTime.dwLowDateTime);
+                        signatures[normalized] = signature;
+                    }
+                }
+            }
+            iterator.increment(error);
+            if (error) {
+                error.clear();
+            }
+        }
+        return signatures;
+    }
+
+    void UpdatePublishedPlaceholder(
+        const std::wstring& relative_path,
+        const std::string& record_id) const {
+        const std::filesystem::path full_path =
+            root_ / ReplaceRelativeSeparators(relative_path);
+        UniqueHandle handle(CreateFileW(
+            full_path.c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL,
+            nullptr));
+        if (!handle.valid()) {
+            throw std::runtime_error(
+                "Could not open published file for placeholder update: win32=" +
+                std::to_string(GetLastError()));
+        }
+
+        const std::wstring identity_text =
+            BuildVersionedFileIdentityText(record_id, relative_path);
+        const std::vector<std::uint8_t> identity =
+            VersionCatalog::EncodeIdentity(identity_text);
+
+        std::vector<std::uint8_t> info_buffer(
+            sizeof(CF_PLACEHOLDER_BASIC_INFO) +
+            CF_PLACEHOLDER_MAX_FILE_IDENTITY_LENGTH);
+        DWORD returned = 0;
+        const HRESULT info_result = CfGetPlaceholderInfo(
+            handle.get(),
+            CF_PLACEHOLDER_INFO_BASIC,
+            info_buffer.data(),
+            static_cast<DWORD>(info_buffer.size()),
+            &returned);
+
+        HRESULT result = E_FAIL;
+        if (FAILED(info_result)) {
+            if (info_result != HRESULT_FROM_WIN32(ERROR_NOT_A_CLOUD_FILE)) {
+                throw std::runtime_error(
+                    "CfGetPlaceholderInfo failed: hresult=" +
+                    std::to_string(static_cast<unsigned long>(info_result)));
+            }
+            result = CfConvertToPlaceholder(
+                handle.get(),
+                identity.data(),
+                static_cast<DWORD>(identity.size()),
+                CF_CONVERT_FLAG_MARK_IN_SYNC,
+                nullptr,
+                nullptr);
+            if (FAILED(result)) {
+                throw std::runtime_error(
+                    "CfConvertToPlaceholder failed: hresult=" +
+                    std::to_string(static_cast<unsigned long>(result)));
+            }
+        } else {
+            result = CfUpdatePlaceholder(
+                handle.get(),
+                nullptr,
+                identity.data(),
+                static_cast<DWORD>(identity.size()),
+                nullptr,
+                0,
+                CF_UPDATE_FLAG_MARK_IN_SYNC,
+                nullptr,
+                nullptr);
+            if (FAILED(result)) {
+                throw std::runtime_error(
+                    "CfUpdatePlaceholder failed: hresult=" +
+                    std::to_string(static_cast<unsigned long>(result)));
+            }
+        }
+        if (!PlaceholderIdentityMatches(full_path, identity)) {
+            throw std::runtime_error(
+                "Published file placeholder identity could not be verified");
+        }
+    }
+
+    static void LogPublishFailure(
+        const std::wstring& stage,
+        const std::wstring& relative_path,
+        const char* message) {
+        const std::wstring wide_message(
+            message,
+            message + std::strlen(message));
+        std::wcerr << L"Versioned publish failed Stage=" << stage
+                   << L" Path: " << relative_path
+                   << L" Error: " << wide_message << L'\n' << std::flush;
+    }
+
+    // Readable runtime status labels: online-only, hydrated, pending-upload,
+    // pending-reconcile, conflict, released, failed Stage=
+    bool CanDehydrate(const std::wstring& relative_path) const {
+        if (IsReservedConflictPath(relative_path)) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(catalog_mutex_);
+        if (unsynced_paths_.count(relative_path) != 0) {
+            return false;
+        }
+        for (const auto& conflict : catalog_.conflicts()) {
+            if (conflict.relative_path == relative_path) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void PersistUnsyncedPaths() const {
+        std::set<std::wstring> snapshot;
+        {
+            std::lock_guard<std::mutex> lock(catalog_mutex_);
+            snapshot = unsynced_paths_;
+        }
+        std::string error;
+        if (!SaveUnsyncedPathsAtomic(
+                ResolveVersionedUnsyncedStatePath(config_), snapshot, &error)) {
+            LogPublishFailure(L"unsynced-state", L"<local>", error.c_str());
+        }
+    }
+
+    static std::string ConflictPathUtf8(const std::wstring& value) {
+        if (value.empty()) {
+            return {};
+        }
+        const int length = WideCharToMultiByte(
+            CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
+            nullptr, 0, nullptr, nullptr);
+        if (length <= 0) {
+            return {};
+        }
+        std::string result(static_cast<std::size_t>(length), '\0');
+        WideCharToMultiByte(
+            CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
+            result.data(), length, nullptr, nullptr);
+        return result;
+    }
+
+    static bool IsHexRecordId(const std::string& record_id) {
+        if (record_id.size() != 64) {
+            return false;
+        }
+        for (const char ch : record_id) {
+            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') ||
+                  (ch >= 'A' && ch <= 'F'))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static bool ReadRegularFileIfExists(
+        const std::filesystem::path& path,
+        std::vector<std::uint8_t>& bytes) {
+        std::error_code ec;
+        if (!std::filesystem::exists(path, ec)) {
+            return false;
+        }
+        std::ifstream input(path, std::ios::binary);
+        if (!input) {
+            throw std::runtime_error("could not open conflict file for reading");
+        }
+        std::ostringstream buffer;
+        buffer << input.rdbuf();
+        const std::string content = buffer.str();
+        bytes.assign(content.begin(), content.end());
+        return true;
+    }
+
+    static void WriteConflictFileAtomic(
+        const std::filesystem::path& path,
+        const std::vector<std::uint8_t>& bytes) {
+        std::error_code create_error;
+        if (path.has_parent_path()) {
+            std::filesystem::create_directories(path.parent_path(), create_error);
+            if (create_error) {
+                throw std::runtime_error("could not create conflict directory");
+            }
+        }
+        static std::atomic<std::uint64_t> sequence{0};
+        const auto suffix = ++sequence;
+        const std::filesystem::path temp = path.parent_path() /
+            (path.filename().wstring() + L".conflict-tmp." +
+             std::to_wstring(GetCurrentProcessId()) + L"." +
+             std::to_wstring(suffix));
+        {
+            std::ofstream output(temp, std::ios::binary | std::ios::trunc);
+            if (!output) {
+                throw std::runtime_error("could not create temporary conflict file");
+            }
+            if (!bytes.empty()) {
+                output.write(
+                    reinterpret_cast<const char*>(bytes.data()),
+                    static_cast<std::streamsize>(bytes.size()));
+            }
+            output.flush();
+            if (!output) {
+                output.close();
+                std::error_code ignored;
+                std::filesystem::remove(temp, ignored);
+                throw std::runtime_error("could not write temporary conflict file");
+            }
+        }
+        if (!MoveFileExW(
+                temp.c_str(),
+                path.c_str(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            const DWORD move_error = GetLastError();
+            std::error_code ignored;
+            std::filesystem::remove(temp, ignored);
+            throw std::runtime_error(
+                "could not atomically place conflict file (win32=" +
+                std::to_string(move_error) + ")");
+        }
+    }
+
+    void MaterializeVersionedConflicts() {
+        std::lock_guard<std::mutex> conflict_lock(conflict_mutex_);
+        const std::filesystem::path state_path =
+            ResolveVersionedConflictStatePath(config_);
+        if (!conflict_state_loaded_) {
+            try {
+                conflict_state_ = LoadVersionedConflictState(state_path);
+            } catch (const std::exception& error) {
+                conflict_state_corrupt_ = true;
+                LogPublishFailure(L"conflict-state", L"<local>", error.what());
+            }
+            conflict_state_loaded_ = true;
+        }
+
+        std::vector<VersionCatalogConflict> active_conflicts;
+        {
+            std::lock_guard<std::mutex> lock(catalog_mutex_);
+            active_conflicts = catalog_.conflicts();
+        }
+
+        bool state_changed = false;
+        const std::filesystem::path fetch_temp =
+            std::filesystem::temp_directory_path() /
+            L"AnyShareNativeWindowsConflictFetch";
+
+        auto protect_record = [&](const VersionedConflictRecord& record) {
+            std::lock_guard<std::mutex> lock(catalog_mutex_);
+            if (!record.relative_path.empty()) {
+                unsynced_paths_.insert(record.relative_path);
+            }
+            if (!record.notice_relative_path.empty()) {
+                unsynced_paths_.insert(record.notice_relative_path);
+            }
+            for (const auto& copy : record.copies) {
+                if (!copy.relative_path.empty()) {
+                    unsynced_paths_.insert(copy.relative_path);
+                }
+            }
+        };
+        for (const auto& existing : conflict_state_.conflicts) {
+            protect_record(existing);
+        }
+
+        for (const auto& conflict : active_conflicts) {
+            if (conflict.relative_path.empty()) {
                 continue;
             }
-
-            const LARGE_INTEGER timestamp = SyntheticFileTime();
-            CF_PLACEHOLDER_CREATE_INFO entry{};
-            entry.RelativeFileName = file_name.c_str();
-            entry.FsMetadata.BasicInfo.FileAttributes =
-                placeholder.kind == VersionCatalogNodeKind::Directory
-                    ? FILE_ATTRIBUTE_DIRECTORY
-                    : FILE_ATTRIBUTE_ARCHIVE;
-            entry.FsMetadata.BasicInfo.CreationTime = timestamp;
-            entry.FsMetadata.BasicInfo.LastAccessTime = timestamp;
-            entry.FsMetadata.BasicInfo.LastWriteTime = timestamp;
-            entry.FsMetadata.BasicInfo.ChangeTime = timestamp;
-            entry.FsMetadata.FileSize = LargeInteger(
-                placeholder.kind == VersionCatalogNodeKind::Directory
-                    ? 0
-                    : static_cast<LONGLONG>(placeholder.size));
-            entry.FileIdentity = const_cast<std::uint8_t*>(placeholder.identity.data());
-            entry.FileIdentityLength = static_cast<DWORD>(placeholder.identity.size());
-            entry.Flags = CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC;
-            if (placeholder.kind == VersionCatalogNodeKind::Directory) {
-                entry.Flags = static_cast<CF_PLACEHOLDER_CREATE_FLAGS>(
-                    entry.Flags | CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION);
+            VersionedConflictRecord* record = nullptr;
+            for (auto& candidate : conflict_state_.conflicts) {
+                if (candidate.relative_path == conflict.relative_path) {
+                    record = &candidate;
+                    break;
+                }
+            }
+            if (record == nullptr) {
+                VersionedConflictState next = conflict_state_;
+                VersionedConflictRecord created;
+                created.relative_path = conflict.relative_path;
+                next.conflicts.push_back(created);
+                conflict_state_ = std::move(next);
+                record = &conflict_state_.conflicts.back();
+                state_changed = true;
+            }
+            if (record->head_record_ids != conflict.head_record_ids) {
+                record->head_record_ids = conflict.head_record_ids;
+                state_changed = true;
+            }
+            if (record->notice_relative_path.empty()) {
+                record->notice_relative_path =
+                    ConflictNoticeRelativePath(conflict.relative_path);
+                state_changed = true;
             }
 
-            DWORD processed = 0;
-            const HRESULT result = CfCreatePlaceholders(
-                parent.c_str(),
-                &entry,
-                1,
-                CF_CREATE_FLAG_STOP_ON_ERROR,
-                &processed);
-            if (FAILED(result) || processed != 1 || FAILED(entry.Result)) {
-                throw std::runtime_error("Could not create a versioned Cloud Files placeholder");
+            for (const auto& head_id : conflict.head_record_ids) {
+                if (!IsHexRecordId(head_id)) {
+                    {
+                        std::lock_guard<std::mutex> lock(catalog_mutex_);
+                        unsynced_paths_.insert(conflict.relative_path);
+                    }
+                    LogPublishFailure(
+                        L"conflict-id", conflict.relative_path,
+                        "conflict head record id is not a 64-hex digest");
+                    continue;
+                }
+                const std::wstring copy_relative =
+                    ConflictCopyRelativePath(conflict.relative_path, head_id);
+                const std::filesystem::path copy_full =
+                    root_ / ReplaceRelativeSeparators(copy_relative);
+                VersionedConflictCopy* metadata = nullptr;
+                for (auto& existing_copy : record->copies) {
+                    if (existing_copy.record_id == head_id) {
+                        metadata = &existing_copy;
+                        break;
+                    }
+                }
+                std::vector<std::uint8_t> existing_bytes;
+                bool exists = false;
+                try {
+                    exists = ReadRegularFileIfExists(copy_full, existing_bytes);
+                } catch (const std::exception& error) {
+                    LogPublishFailure(L"conflict-copy-read", copy_relative, error.what());
+                    exists = true;
+                }
+                if (exists) {
+                    const std::string actual_sha = ComputeSha256Hex(existing_bytes);
+                    if (metadata == nullptr) {
+                        VersionedConflictState next = conflict_state_;
+                        // Re-locate record after copy to keep pointers safe.
+                        for (auto& candidate : next.conflicts) {
+                            if (candidate.relative_path == conflict.relative_path) {
+                                candidate.copies.push_back(
+                                    VersionedConflictCopy{head_id, copy_relative, actual_sha});
+                                break;
+                            }
+                        }
+                        conflict_state_ = std::move(next);
+                        record = nullptr;
+                        for (auto& candidate : conflict_state_.conflicts) {
+                            if (candidate.relative_path == conflict.relative_path) {
+                                record = &candidate;
+                                break;
+                            }
+                        }
+                        state_changed = true;
+                    }
+                } else {
+                    try {
+                        const std::vector<std::uint8_t> verified =
+                            bridge_.FetchVerifiedRecord(head_id, fetch_temp);
+                        std::vector<std::uint8_t> raced_bytes;
+                        if (ReadRegularFileIfExists(copy_full, raced_bytes)) {
+                            const std::string raced_sha = ComputeSha256Hex(raced_bytes);
+                            if (metadata == nullptr && record != nullptr) {
+                                record->copies.push_back(
+                                    VersionedConflictCopy{head_id, copy_relative, raced_sha});
+                                state_changed = true;
+                            }
+                        } else {
+                            WriteConflictFileAtomic(copy_full, verified);
+                            const std::string verified_sha = ComputeSha256Hex(verified);
+                            if (record != nullptr) {
+                                if (metadata != nullptr) {
+                                    metadata->relative_path = copy_relative;
+                                    metadata->sha256 = verified_sha;
+                                } else {
+                                    record->copies.push_back(
+                                        VersionedConflictCopy{head_id, copy_relative, verified_sha});
+                                }
+                            }
+                            state_changed = true;
+                            std::wcout << L"Visible conflict copy: "
+                                       << copy_relative << L'\n' << std::flush;
+                        }
+                    } catch (const std::exception& error) {
+                        LogPublishFailure(L"conflict-copy-fetch", copy_relative, error.what());
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lock(catalog_mutex_);
+                    unsynced_paths_.insert(copy_relative);
+                    unsynced_paths_.insert(conflict.relative_path);
+                }
             }
-            if (!PlaceholderIdentityMatches(full_path, placeholder.identity)) {
-                throw std::runtime_error("A newly created versioned placeholder could not be verified");
+
+            if (record == nullptr) {
+                continue;
             }
-            std::wcout << L"Visible versioned placeholder: " << normalized << L'\n' << std::flush;
+            const std::wstring notice_relative = record->notice_relative_path;
+            const std::filesystem::path notice_full =
+                root_ / ReplaceRelativeSeparators(notice_relative);
+            const std::string notice_text = BuildVersionedConflictNoticeText(
+                conflict.relative_path, conflict.head_record_ids);
+            const std::vector<std::uint8_t> desired_notice(
+                notice_text.begin(), notice_text.end());
+            const std::string desired_sha = ComputeSha256Hex(desired_notice);
+            std::vector<std::uint8_t> existing_notice;
+            bool notice_exists = false;
+            try {
+                notice_exists = ReadRegularFileIfExists(notice_full, existing_notice);
+            } catch (const std::exception& error) {
+                LogPublishFailure(L"conflict-notice-read", notice_relative, error.what());
+                notice_exists = true;
+            }
+            if (!notice_exists) {
+                try {
+                    WriteConflictFileAtomic(notice_full, desired_notice);
+                    record->notice_sha256 = desired_sha;
+                    state_changed = true;
+                    std::wcout << L"Visible conflict notice: "
+                               << notice_relative << L'\n' << std::flush;
+                } catch (const std::exception& error) {
+                    LogPublishFailure(L"conflict-notice-write", notice_relative, error.what());
+                }
+            } else {
+                const std::string actual_sha = ComputeSha256Hex(existing_notice);
+                if (existing_notice == desired_notice) {
+                    if (record->notice_sha256 != desired_sha) {
+                        record->notice_sha256 = desired_sha;
+                        state_changed = true;
+                    }
+                } else if (!record->notice_sha256.empty() &&
+                           actual_sha == record->notice_sha256) {
+                    try {
+                        WriteConflictFileAtomic(notice_full, desired_notice);
+                        record->notice_sha256 = desired_sha;
+                        state_changed = true;
+                    } catch (const std::exception& error) {
+                        LogPublishFailure(
+                            L"conflict-notice-write", notice_relative, error.what());
+                    }
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(catalog_mutex_);
+                unsynced_paths_.insert(notice_relative);
+                unsynced_paths_.insert(conflict.relative_path);
+            }
+        }
+
+        std::set<std::wstring> active_conflict_paths;
+        std::set<std::wstring> retained_reserved_paths;
+        for (const auto& conflict : active_conflicts) {
+            if (conflict.relative_path.empty()) {
+                continue;
+            }
+            active_conflict_paths.insert(conflict.relative_path);
+            retained_reserved_paths.insert(
+                ConflictNoticeRelativePath(conflict.relative_path));
+            for (const auto& head_id : conflict.head_record_ids) {
+                if (IsHexRecordId(head_id)) {
+                    retained_reserved_paths.insert(
+                        ConflictCopyRelativePath(conflict.relative_path, head_id));
+                }
+            }
+        }
+
+        VersionedConflictState reconciled_state;
+        for (const auto& record : conflict_state_.conflicts) {
+            if (active_conflict_paths.count(record.relative_path) != 0) {
+                reconciled_state.conflicts.push_back(record);
+                continue;
+            }
+            bool any_file_exists = false;
+            auto check_exists = [&](const std::wstring& relative_path) {
+                if (relative_path.empty()) {
+                    return;
+                }
+                try {
+                    std::vector<std::uint8_t> ignored_bytes;
+                    if (ReadRegularFileIfExists(
+                            root_ / ReplaceRelativeSeparators(relative_path),
+                            ignored_bytes)) {
+                        any_file_exists = true;
+                    }
+                } catch (...) {
+                    any_file_exists = true;
+                }
+            };
+            if (!record.notice_relative_path.empty()) {
+                check_exists(record.notice_relative_path);
+            }
+            for (const auto& copy : record.copies) {
+                check_exists(copy.relative_path);
+            }
+            if (any_file_exists) {
+                reconciled_state.conflicts.push_back(record);
+                if (!record.notice_relative_path.empty()) {
+                    retained_reserved_paths.insert(record.notice_relative_path);
+                }
+                for (const auto& copy : record.copies) {
+                    if (!copy.relative_path.empty()) {
+                        retained_reserved_paths.insert(copy.relative_path);
+                    }
+                }
+            } else {
+                state_changed = true;
+            }
+        }
+        conflict_state_ = std::move(reconciled_state);
+        {
+            std::lock_guard<std::mutex> lock(catalog_mutex_);
+            for (auto it = unsynced_paths_.begin();
+                 it != unsynced_paths_.end();) {
+                if (IsReservedConflictPath(*it) &&
+                    retained_reserved_paths.count(*it) == 0) {
+                    it = unsynced_paths_.erase(it);
+                    continue;
+                }
+                ++it;
+            }
+        }
+
+        if (state_changed && !conflict_state_corrupt_) {
+            std::string state_error;
+            if (!SaveVersionedConflictStateAtomic(
+                    state_path, conflict_state_, &state_error)) {
+                LogPublishFailure(
+                    L"conflict-state-write", L"<local>", state_error.c_str());
+            }
+        }
+        PersistUnsyncedPaths();
+    }
+
+    void RefreshCatalogFromRemote() {
+        std::string payload;
+        VersionCatalog remote;
+        try {
+            remote = bridge_.FetchCatalog(&payload);
+        } catch (const std::exception& error) {
+            LogPublishFailure(L"catalog-refresh", L"<remote>", error.what());
+            return;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(catalog_mutex_);
+            std::set<std::wstring> protected_paths = unsynced_paths_;
+            for (const auto& item : failed_signatures_) {
+                protected_paths.insert(item.first);
+            }
+            for (const auto& item : last_signatures_) {
+                protected_paths.insert(item.first);
+            }
+            MergeRemoteCatalogPreservingLocal(remote, catalog_, protected_paths);
+            catalog_ = std::move(remote);
+            ++catalog_generation_;
+            for (const auto& conflict : catalog_.conflicts()) {
+                unsynced_paths_.insert(conflict.relative_path);
+            }
+        }
+
+        std::string cache_error;
+        if (!SaveCatalogCacheAtomic(
+                ResolveVersionedCatalogCachePath(config_),
+                payload,
+                &cache_error)) {
+            LogPublishFailure(L"catalog-cache", L"<remote>", cache_error.c_str());
+        }
+
+        PersistUnsyncedPaths();
+        try {
+            CreateVersionedPlaceholders();
+        } catch (const std::exception& error) {
+            LogPublishFailure(L"catalog-placeholders", L"<sync-root>", error.what());
+        }
+        try {
+            MaterializeVersionedConflicts();
+        } catch (const std::exception& error) {
+            LogPublishFailure(L"conflict-materialize", L"<sync-root>", error.what());
+        }
+        std::wcout << L"Versioned catalog refreshed: " << catalog_.nodes().size()
+                   << L" nodes, " << catalog_.entries().size()
+                   << L" entries, " << catalog_.conflicts().size()
+                   << L" conflicts\n" << std::flush;
+    }
+
+    void RunVersionedCatalogRefreshMonitor() {
+        auto last_attempt = std::chrono::steady_clock::now();
+        while (!stopping_.load()) {
+            const DWORD wait_result =
+                WaitForSingleObject(stop_event_, kPublishPollMilliseconds);
+            if (stopping_.load() || wait_result == WAIT_OBJECT_0) {
+                break;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (!IsCatalogRefreshDue(now, last_attempt)) {
+                continue;
+            }
+            last_attempt = now;
+            RefreshCatalogFromRemote();
+        }
+    }
+
+    void RunVersionedPublishMonitor() {
+        std::uint64_t seen_catalog_generation = catalog_generation_.load();
+        while (!stopping_.load()) {
+            const DWORD wait_result =
+                WaitForSingleObject(stop_event_, kPublishPollMilliseconds);
+            if (stopping_.load() || wait_result == WAIT_OBJECT_0) {
+                break;
+            }
+
+            try {
+                const std::uint64_t current_generation = catalog_generation_.load();
+                if (current_generation != seen_catalog_generation) {
+                    failed_signatures_.clear();
+                    seen_catalog_generation = current_generation;
+                }
+                const auto current_signatures = ScanHydratedLocalFiles();
+                for (auto it = last_signatures_.begin(); it != last_signatures_.end();) {
+                    if (current_signatures.count(it->first) == 0) {
+                        it = last_signatures_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                for (auto it = failed_signatures_.begin(); it != failed_signatures_.end();) {
+                    if (current_signatures.count(it->first) == 0) {
+                        it = failed_signatures_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                for (auto it = published_signatures_.begin();
+                     it != published_signatures_.end();) {
+                    if (current_signatures.count(it->first) == 0) {
+                        it = published_signatures_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lock(catalog_mutex_);
+                    for (auto it = unsynced_paths_.begin(); it != unsynced_paths_.end();) {
+                        if (current_signatures.count(*it) == 0) {
+                            bool keep_protected = IsReservedConflictPath(*it);
+                            if (!keep_protected) {
+                                for (const auto& conflict : catalog_.conflicts()) {
+                                    if (conflict.relative_path == *it) {
+                                        keep_protected = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!keep_protected) {
+                                it = unsynced_paths_.erase(it);
+                                continue;
+                            }
+                        }
+                        ++it;
+                    }
+                }
+
+                for (const auto& item : current_signatures) {
+                    const std::wstring& relative_path = item.first;
+                    const LocalFileSignature& signature = item.second;
+
+                    const auto previous = last_signatures_.find(relative_path);
+                    if (previous == last_signatures_.end() ||
+                        previous->second != signature) {
+                        last_signatures_[relative_path] = signature;
+                        {
+                            std::lock_guard<std::mutex> lock(catalog_mutex_);
+                            unsynced_paths_.insert(relative_path);
+                        }
+                        continue;
+                    }
+
+                    const auto published = published_signatures_.find(relative_path);
+                    if (published != published_signatures_.end() &&
+                        published->second == signature) {
+                        {
+                            std::lock_guard<std::mutex> lock(catalog_mutex_);
+                            unsynced_paths_.erase(relative_path);
+                        }
+                        continue;
+                    }
+                    const auto failed = failed_signatures_.find(relative_path);
+                    if (failed != failed_signatures_.end() &&
+                        failed->second == signature) {
+                        {
+                            std::lock_guard<std::mutex> lock(catalog_mutex_);
+                            unsynced_paths_.insert(relative_path);
+                        }
+                        continue;
+                    }
+
+                    std::wstring stage = L"local-hash";
+                    try {
+                        std::optional<VersionCatalogEntry> existing;
+                        {
+                            std::lock_guard<std::mutex> lock(catalog_mutex_);
+                            for (const auto& entry : catalog_.entries()) {
+                                if (entry.relative_path == relative_path) {
+                                    existing = entry;
+                                    break;
+                                }
+                            }
+                        }
+
+                        const std::filesystem::path full_path =
+                            root_ / ReplaceRelativeSeparators(relative_path);
+                        if (existing.has_value()) {
+                            const auto local_bytes = ReadHydratedLocalFile(full_path);
+                            if (existing->size == local_bytes.size() &&
+                                existing->sha256 == ComputeSha256Hex(local_bytes)) {
+                                published_signatures_[relative_path] = signature;
+                                failed_signatures_.erase(relative_path);
+                                {
+                                    std::lock_guard<std::mutex> lock(catalog_mutex_);
+                                    unsynced_paths_.erase(relative_path);
+                                }
+                                continue;
+                            }
+                        }
+
+                        stage = L"publish";
+                        const std::optional<std::string> parent_record_id =
+                            existing.has_value()
+                                ? std::optional<std::string>(existing->record_id)
+                                : std::nullopt;
+                        const VersionCatalogEntry published_entry =
+                            bridge_.PublishFile(
+                                relative_path,
+                                full_path,
+                                parent_record_id);
+                        {
+                            std::lock_guard<std::mutex> lock(catalog_mutex_);
+                            catalog_.UpsertEntry(published_entry);
+                        }
+                        published_signatures_[relative_path] = signature;
+                        failed_signatures_.erase(relative_path);
+                        std::wcout << L"Published versioned file: " << relative_path
+                                   << L" record="
+                                   << std::wstring(
+                                          published_entry.record_id.begin(),
+                                          published_entry.record_id.end())
+                                   << L'\n' << std::flush;
+
+                        stage = L"placeholder-update";
+                        UpdatePublishedPlaceholder(
+                            relative_path,
+                            published_entry.record_id);
+                        {
+                            std::lock_guard<std::mutex> lock(catalog_mutex_);
+                            unsynced_paths_.erase(relative_path);
+                        }
+                    } catch (const std::exception& error) {
+                        failed_signatures_[relative_path] = signature;
+                        {
+                            std::lock_guard<std::mutex> lock(catalog_mutex_);
+                            unsynced_paths_.insert(relative_path);
+                        }
+                        LogPublishFailure(stage, relative_path, error.what());
+                    } catch (...) {
+                        failed_signatures_[relative_path] = signature;
+                        {
+                            std::lock_guard<std::mutex> lock(catalog_mutex_);
+                            unsynced_paths_.insert(relative_path);
+                        }
+                        LogPublishFailure(stage, relative_path, "unknown exception");
+                    }
+                }
+                PersistUnsyncedPaths();
+            } catch (const std::exception& error) {
+                LogPublishFailure(L"scan", L"<sync-root>", error.what());
+                PersistUnsyncedPaths();
+            } catch (...) {
+                LogPublishFailure(L"scan", L"<sync-root>", "unknown exception");
+                PersistUnsyncedPaths();
+            }
         }
     }
 
@@ -1354,6 +2357,77 @@ private:
         const CF_CALLBACK_INFO*,
         const CF_CALLBACK_PARAMETERS*) {}
 
+    static void CALLBACK OnNotifyDehydrate(
+        const CF_CALLBACK_INFO* callback_info,
+        const CF_CALLBACK_PARAMETERS*) {
+        if (active_ != nullptr) {
+            active_->AcknowledgeDehydration(callback_info);
+        }
+    }
+
+    static void CALLBACK OnNotifyDehydrateCompletion(
+        const CF_CALLBACK_INFO*,
+        const CF_CALLBACK_PARAMETERS*) {}
+
+    void AcknowledgeDehydration(const CF_CALLBACK_INFO* callback_info) const {
+        const auto decoded_identity = VersionCatalog::DecodeIdentity(
+            callback_info->FileIdentity,
+            callback_info->FileIdentityLength);
+        bool protected_path = false;
+        if (decoded_identity.has_value()) {
+            std::lock_guard<std::mutex> lock(catalog_mutex_);
+            const VersionCatalogNode* node =
+                catalog_.FindByIdentity(*decoded_identity);
+            if (node != nullptr) {
+                if (unsynced_paths_.count(node->relative_path) != 0) {
+                    protected_path = true;
+                }
+                for (const auto& conflict : catalog_.conflicts()) {
+                    if (conflict.relative_path == node->relative_path) {
+                        protected_path = true;
+                        break;
+                    }
+                }
+            }
+        }
+        const DehydrationAcknowledgement decision =
+            DecideDehydrationAcknowledgement(
+                callback_info->FileIdentity != nullptr &&
+                    callback_info->FileIdentityLength > 0,
+                protected_path);
+        const NTSTATUS completion_status =
+            decision == DehydrationAcknowledgement::Allow
+                ? STATUS_SUCCESS
+                : STATUS_CLOUD_FILE_DEHYDRATION_DISALLOWED;
+
+        CF_OPERATION_INFO operation_info{};
+        operation_info.StructSize = sizeof(operation_info);
+        operation_info.Type = CF_OPERATION_TYPE_ACK_DEHYDRATE;
+        operation_info.ConnectionKey = callback_info->ConnectionKey;
+        operation_info.TransferKey = callback_info->TransferKey;
+        operation_info.CorrelationVector = callback_info->CorrelationVector;
+        operation_info.RequestKey = callback_info->RequestKey;
+        CF_OPERATION_PARAMETERS operation_parameters{};
+        operation_parameters.ParamSize =
+            ASNW_SIZE_OF_OP_PARAM(AckDehydrate);
+        operation_parameters.AckDehydrate.Flags =
+            CF_OPERATION_ACK_DEHYDRATE_FLAG_NONE;
+        operation_parameters.AckDehydrate.CompletionStatus = completion_status;
+        operation_parameters.AckDehydrate.FileIdentity =
+            decision == DehydrationAcknowledgement::Allow
+                ? callback_info->FileIdentity
+                : nullptr;
+        operation_parameters.AckDehydrate.FileIdentityLength =
+            decision == DehydrationAcknowledgement::Allow
+                ? callback_info->FileIdentityLength
+                : 0;
+        const HRESULT result = CfExecute(&operation_info, &operation_parameters);
+        if (FAILED(result)) {
+            std::wcerr << L"Could not acknowledge placeholder dehydration: "
+                       << HResultText(result) << L'\n';
+        }
+    }
+
     void FetchData(
         const CF_CALLBACK_INFO* callback_info,
         const CF_CALLBACK_PARAMETERS* parameters) const {
@@ -1364,8 +2438,17 @@ private:
             callback_info->FileIdentity,
             callback_info->FileIdentityLength);
         const std::wstring identity = decoded_identity.value_or(std::wstring{});
-        const VersionCatalogNode* node = catalog_.FindByIdentity(identity);
-        if (node == nullptr || node->kind != VersionCatalogNodeKind::File || !node->entry.has_value()) {
+        std::optional<VersionCatalogEntry> entry;
+        {
+            std::lock_guard<std::mutex> lock(catalog_mutex_);
+            const VersionCatalogNode* node = catalog_.FindByIdentity(identity);
+            if (node != nullptr &&
+                node->kind == VersionCatalogNodeKind::File &&
+                node->entry.has_value()) {
+                entry = *node->entry;
+            }
+        }
+        if (!entry.has_value()) {
             CompleteTransfer(
                 callback_info,
                 offset,
@@ -1377,9 +2460,23 @@ private:
 
         const std::filesystem::path temp_directory = std::filesystem::temp_directory_path();
         try {
-            const auto bytes = bridge_.FetchVerifiedBytes(*node->entry, temp_directory);
+            std::vector<std::uint8_t> bytes;
+            try {
+                bytes = bridge_.FetchVerifiedBytes(*entry, temp_directory);
+            } catch (const std::exception& first_error) {
+                if (!IsRetryableVersionedFetchFailure(first_error.what(), 0)) {
+                    throw;
+                }
+                Sleep(100);
+                try {
+                    bytes = bridge_.FetchVerifiedBytes(*entry, temp_directory);
+                } catch (const std::exception& second_error) {
+                    throw std::runtime_error(
+                        std::string(first_error.what()) + "; retry failed: " + second_error.what());
+                }
+            }
             const auto verified = VersionCatalog::VerifyAndReadRange(
-                *node->entry,
+                *entry,
                 bytes,
                 static_cast<std::uint64_t>(offset.QuadPart < 0 ? 0 : offset.QuadPart),
                 static_cast<std::uint64_t>(requested_length.QuadPart < 0 ? 0 : requested_length.QuadPart));
@@ -1403,13 +2500,25 @@ private:
     VersionedBridgeConfig config_;
     VersionedBridge bridge_;
     std::filesystem::path root_;
+    mutable std::mutex catalog_mutex_;
+    std::mutex conflict_mutex_;
+    VersionedConflictState conflict_state_;
+    bool conflict_state_loaded_ = false;
+    bool conflict_state_corrupt_ = false;
     VersionCatalog catalog_;
+    std::map<std::wstring, LocalFileSignature> last_signatures_;
+    std::map<std::wstring, LocalFileSignature> failed_signatures_;
+    std::map<std::wstring, LocalFileSignature> published_signatures_;
+    std::set<std::wstring> unsynced_paths_;
     CF_CONNECTION_KEY connection_key_{};
     bool connected_ = false;
     std::string last_error_;
     std::atomic_bool stopping_{false};
     HANDLE stop_event_ = nullptr;
     std::thread monitor_thread_;
+    std::thread publish_thread_;
+    std::thread refresh_thread_;
+    std::atomic<std::uint64_t> catalog_generation_{0};
     bool pin_monitor_reaped_ = true;
 
     static VersionedProviderRuntime* active_;
@@ -1420,6 +2529,9 @@ VersionedProviderRuntime* VersionedProviderRuntime::active_ = nullptr;
 CF_CALLBACK_REGISTRATION VersionedProviderRuntime::callback_table_[] = {
     {CF_CALLBACK_TYPE_FETCH_DATA, &VersionedProviderRuntime::OnFetchData},
     {CF_CALLBACK_TYPE_CANCEL_FETCH_DATA, &VersionedProviderRuntime::OnCancelFetchData},
+    {CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE, &VersionedProviderRuntime::OnNotifyDehydrate},
+    {CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE_COMPLETION,
+     &VersionedProviderRuntime::OnNotifyDehydrateCompletion},
     CF_CALLBACK_REGISTRATION_END,
 };
 
@@ -1455,6 +2567,53 @@ int RunVersionedProvider(const VersionedBridgeConfig& config, const std::filesys
         std::cerr << "The versioned provider could not start: " << error.what() << '\n';
     } catch (...) {
         std::wcerr << L"The versioned provider could not start.\n";
+    }
+    winrt::uninit_apartment();
+    return result;
+}
+
+
+int UnregisterVersionedProvider(
+    const VersionedBridgeConfig& config,
+    const std::filesystem::path& sync_root,
+    const bool preflight_only) {
+    const VersionedUninstallSafety safety = InspectVersionedUninstallSafety(config, sync_root);
+    if (!safety.safe()) {
+        std::cerr << FormatVersionedUninstallSafety(safety);
+        std::wcerr << L"Refusing to unregister the versioned sync root while local content or "
+                      L"unresolved changes remain.\n";
+        return 3;
+    }
+    if (preflight_only) {
+        std::wcout << L"Versioned uninstall preflight: SAFE\n" << std::flush;
+        return 0;
+    }
+
+    winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    int result = 1;
+    try {
+        RequirePackageIdentity();
+        const std::wstring sync_root_id =
+            std::wstring(L"AnyShareNativeWindowsVersioned!") + CurrentUserSid() +
+            L"!" + kSyncRootIdAccount;
+        try {
+            winrt::Windows::Storage::Provider::StorageProviderSyncRootManager::Unregister(
+                winrt::hstring(sync_root_id));
+            std::wcout << L"Unregistered versioned sync root\n" << std::flush;
+            result = 0;
+        } catch (const winrt::hresult_error& error) {
+            if (error.code() == HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) {
+                std::wcout << L"Versioned sync root was already unregistered\n" << std::flush;
+                result = 0;
+            } else {
+                std::wcerr << L"StorageProviderSyncRootManager::Unregister failed: "
+                           << HResultText(error.code()) << L'\n';
+            }
+        }
+    } catch (const std::exception& error) {
+        std::cerr << "Could not unregister the versioned provider: " << error.what() << '\n';
+    } catch (...) {
+        std::wcerr << L"Could not unregister the versioned provider.\n";
     }
     winrt::uninit_apartment();
     return result;
