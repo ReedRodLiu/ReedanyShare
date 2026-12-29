@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.reedrodliu.anyshare.core</string>
+	<!-- ProgramArguments points at the bundled core executable so launchd never
+	     resolves a PATH lookup or an unbundled binary. build_unified_app.sh
+	     renders the bundled core path (default /Applications/ReedAnyshare.app/Contents/MacOS/anyshare-core).
+	     The core keeps its default data directory (~/.anyshare-bidir-sync),
+	     matching what the GUI's auto-launch uses. -->
+	<key>ProgramArguments</key>
+	<array>
+		<string>@@CORE_EXECUTABLE@@</string>
+		<string>daemon</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<false/>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+</dict>
+</plist>

@@ -1,0 +1,57 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "ReedAnyshare",
+  "version": "0.1.0",
+  "identifier": "com.reedrodliu.anyshare.gui",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "ReedAnyshare",
+        "width": 1180,
+        "height": 800,
+        "minWidth": 860,
+        "minHeight": 600,
+        "resizable": true,
+        "fullscreen": false,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "category": "Utility",
+    "shortDescription": "ReedAnyshare desktop sync client",
+    "longDescription": "Desktop GUI for the ReedAnyshare sync core: overview, file states, conflicts, settings, and tray controls.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico",
+      "icons/AppIcon.icon"
+    ],
+    "createUpdaterArtifacts": false,
+    "macOS": {
+      "minimumSystemVersion": "13.0"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDkwRDQ0QzQyREQ3NzQ4MkYKUldRdlNIZmRRa3pVa09RekFDZEZyS3JjeXc1cFNUeElQdHVGQmlHYlNyMlZBWUxXNHlNOXVoWTkK",
+      "endpoints": [
+        "https://updates.reedrodliu.invalid/reedanyshare/stable/latest.json"
+      ]
+    }
+  }
+}

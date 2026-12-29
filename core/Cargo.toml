@@ -1,0 +1,37 @@
+[package]
+name = "anyshare-core"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "anyshare-core"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "cookies", "blocking"] }
+openssl = { version = "0.10", features = ["vendored"] }
+rustls = { version = "0.23", features = ["ring"] }
+rustls-pki-types = "1"
+rustls-pemfile = "2"
+webpki-roots = "0.26"
+sha2 = "0.10"
+rsa = { version = "0.9", features = ["pem"] }
+pkcs1 = "0.7"
+spki = "0.7"
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "sync", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+time = "0.3"
+rpassword = "7"
+rusqlite = { version = "0.44", features = ["bundled"] }
+uuid = { version = "1", features = ["v4"] }
+libc = "0.2"
+
+[dev-dependencies]
+rcgen = "0.13"
+tempfile = "3"

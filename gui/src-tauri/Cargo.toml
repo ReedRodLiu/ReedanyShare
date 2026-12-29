@@ -1,0 +1,30 @@
+[package]
+name = "anyshare-gui"
+version = "0.1.0"
+description = "ReedAnyshare desktop GUI (Tauri v2 shell over anyshare-core)"
+authors = ["ReedRod Lau <ReedRodLiu@users.noreply.github.com>"]
+edition = "2021"
+rust-version = "1.77"
+publish = false
+
+[lib]
+name = "anyshare_gui"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anyshare-core = { path = "../../core" }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-updater = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[features]
+# Enabled by `tauri dev` / `tauri build`; needed for custom protocol and dev URLs.
+custom-protocol = ["tauri/custom-protocol"]

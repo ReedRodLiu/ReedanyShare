@@ -1,0 +1,24 @@
+{
+  "fill": { "solid": "srgb:0.07,0.13,0.24,1.00" },
+  "groups": [
+    {
+      "layers": [
+        {
+          "glass": false,
+          "image-name-specializations": [
+            { "value": "AppIcon-Light.png" },
+            { "appearance": "dark", "value": "AppIcon-Dark.png" },
+            { "appearance": "tinted", "value": "AppIcon-Light.png" }
+          ],
+          "name": "ReedAnyshare",
+          "position": { "scale": 1, "translation-in-points": [0, 0] }
+        }
+      ],
+      "name": "Reed Blade",
+      "shadow": { "kind": "none", "opacity": 0 },
+      "specular": false,
+      "translucency": { "enabled": false, "value": 0 }
+    }
+  ],
+  "supported-platforms": { "squares": ["macOS"] }
+}

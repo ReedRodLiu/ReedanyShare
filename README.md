@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-Independent AnyShare file synchronization engine and native on-demand mount prototypes for macOS (File Provider) and Windows (Cloud Files API).
+Independent AnyShare file synchronization engine (Rust mainline) with a desktop GUI, daemon, and native on-demand mount prototypes for macOS (File Provider) and Windows (Cloud Files API).
 
 > **Disclaimer:** ReedanyShare is an unofficial independent project and is not affiliated with, endorsed by, or sponsored by AISHU. No proprietary client binaries, deployment certificates, credentials, or server addresses are included in this repository.
 
@@ -10,7 +10,11 @@ Independent AnyShare file synchronization engine and native on-demand mount prot
 
 | Path | Description |
 | --- | --- |
-| [`anyshare_bidir_sync/`](anyshare_bidir_sync/) | Independent bidirectional and versioned sync CLI (`direct` and `versioned` modes), strict TLS verification with optional leaf-certificate pinning, durable SQLite remote-write intent journal, and Windows Credential Manager support. |
+| [`core/`](core/) | Rust sync core (`anyshare-core`): daemon, HTTP contract, TLS/TOFU, auth, durable state, and no-delete bidirectional engine. |
+| [`gui/`](gui/) | Tauri desktop GUI (`anyshare-gui`) with onboarding, dedicated sync-root wizard, activity/conflicts/settings views. |
+| [`packaging/rust/`](packaging/rust/) | Unified macOS `.app`/`.DMG`, Windows NSIS installer, version checks, and updater archive scripts. |
+| [`docs/contract/core-contract-v1.md`](docs/contract/core-contract-v1.md) | Core external IPC contract (semantics and directory; field types are defined by `core/` serde structures and `anyshare-core contract export`). |
+| [`anyshare_bidir_sync/`](anyshare_bidir_sync/) | **Frozen Python reference archive** (read-only): bidirectional and versioned sync CLI (`direct` and `versioned` modes), strict TLS verification with optional leaf-certificate pinning, durable SQLite remote-write intent journal, and Windows Credential Manager support. New features land in the Rust mainline above. |
 | [`anyshare_sync_probe/`](anyshare_sync_probe/) | Reusable AnyShare web REST client and small-file transport probe primitives used by `anyshare_bidir_sync`. |
 | [`macOS/AnyShareNativeMac/`](macOS/AnyShareNativeMac/) | Native macOS replicated `NSFileProviderReplicatedExtension` prototype with on-demand download, `Keep Downloaded` / `Stop Keeping Downloaded` actions, eviction, and versioned catalog bridge support. |
 | [`windows/AnyShareNativeWindows/`](windows/AnyShareNativeWindows/) | Native Windows Cloud Files API (`cfapi`) prototype with Explorer placeholder hydration/dehydration, package identity checks, and versioned catalog bridge support. |
@@ -25,7 +29,28 @@ Independent AnyShare file synchronization engine and native on-demand mount prot
 - **Crash-safe direct writes:** records remote write intents in a durable `.remote-intents.sqlite3` journal before issuing writes; ambiguous interrupted writes stop cleanly for inspection via `pending-writes`.
 - **Mode isolation:** `direct` and `versioned` sync modes validate the remote root layout before writing local files or state.
 
-## Quick Start
+## Quick Start (Rust mainline)
+
+Requires Rust (stable), Node.js/npm, and platform toolchains (Xcode command-line tools on macOS; Visual Studio Build Tools + Strawberry Perl + NSIS on Windows).
+
+```bash
+# Build and test the Rust workspace
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+
+# Desktop GUI tests and build
+cd gui && npm test && npm run build && cd ..
+
+# Unified macOS app + DMG (optional Developer ID signing via --sign-identity/--team-id)
+packaging/rust/macos/build_unified_app.sh
+
+# Windows NSIS installer (bundles anyshare-core.exe next to anyshare-gui.exe)
+powershell -NoProfile -ExecutionPolicy Bypass -File packaging/rust/windows/build_nsis.ps1
+```
+
+See [`packaging/rust/README.md`](packaging/rust/README.md) for signing, notarization, and updater details.
+
+## Quick Start (frozen Python reference)
 
 ### 1. Install Python dependencies
 

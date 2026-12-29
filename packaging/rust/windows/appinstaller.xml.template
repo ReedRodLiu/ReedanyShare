@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- .appinstaller template for MSIX auto-update via App Installer.
+     Rendered by build_msix.ps1. @@PACKAGE_NAME@@, @@PUBLISHER@@, @@VERSION_4PART@@ (must equal
+     AppxManifest Identity Version; verify_versions.py checks it), @@APPINSTALLER_URI@@ and
+     @@MSIX_URI@@ (HTTPS feed URLs supplied at feed generation time via -FeedBaseUrl).
+     OnLaunch with HoursBetweenUpdateChecks=0 checks the feed whenever the app launches;
+     AutomaticBackgroundTask keeps the package updated while it runs. -->
+<AppInstaller
+  xmlns="http://schemas.microsoft.com/appx/appinstaller/2018"
+  Uri="@@APPINSTALLER_URI@@"
+  Version="0.1.0.0">
+  <MainBundle
+    Name="@@PACKAGE_NAME@@"
+    Version="0.1.0.0"
+    Publisher="@@PUBLISHER@@"
+    Uri="@@MSIX_URI@@" />
+  <UpdateSettings>
+    <OnLaunch HoursBetweenUpdateChecks="0" ShowPrompt="false" />
+    <AutomaticBackgroundTask />
+  </UpdateSettings>
+</AppInstaller>

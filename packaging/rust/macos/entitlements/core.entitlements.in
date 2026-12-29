@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- The bare core Mach-O has no embedded provisioning profile, so this
+	     template intentionally carries only the app-group entitlement. Keep it
+	     minimal: sandbox or application-identifier keys on a profile-less
+	     binary would prevent launch under AMFI. -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>@@TEAM_ID@@.com.reedrodliu.anyshare.native-macos</string>
+	</array>
+</dict>
+</plist>

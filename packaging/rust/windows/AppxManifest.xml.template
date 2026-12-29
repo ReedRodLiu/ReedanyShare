@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Production MSIX manifest template for the unified ReedAnyshare package.
+     Rendered by build_msix.ps1: @@PUBLISHER@@ (cert subject DN), @@PUBLISHER_DISPLAY_NAME@@,
+     @@PROCESSOR_ARCHITECTURE@@ (x64|arm64).
+     Identity Version is the shared semantic version with a .0 fourth part; verify_versions.py
+     fails when it drifts from the other components.
+     This is NOT the synthetic provider test manifest at windows/AnyShareNativeWindows/package/. -->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+  xmlns:desktop3="http://schemas.microsoft.com/appx/manifest/desktop/windows10/3"
+  IgnorableNamespaces="uap rescap desktop desktop3">
+
+  <Identity
+    Name="ReedRodLiu.ReedAnyshare"
+    Publisher="@@PUBLISHER@@"
+    ProcessorArchitecture="@@PROCESSOR_ARCHITECTURE@@"
+    Version="0.1.0.0" />
+
+  <Properties>
+    <DisplayName>ReedAnyshare</DisplayName>
+    <PublisherDisplayName>@@PUBLISHER_DISPLAY_NAME@@</PublisherDisplayName>
+    <Description>ReedAnyshare desktop sync client (GUI, core daemon, and File Provider)</Description>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-us" />
+    <Resource Language="zh-cn" />
+  </Resources>
+
+  <Applications>
+    <Application Id="ReedAnyshare" Executable="ReedAnyshare.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="ReedAnyshare"
+        Description="ReedAnyshare desktop sync client"
+        BackgroundColor="#1258A8"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png">
+        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" />
+      </uap:VisualElements>
+      <Extensions>
+        <!-- Core daemon autostart; the GUI connects to the already-running core instead of spawning another. -->
+        <desktop:Extension Category="windows.startupTask" Executable="anyshare-core.exe" EntryPoint="Windows.FullTrustApplication">
+          <desktop:StartupTask TaskId="ReedAnyshareCore" Enabled="true" DisplayName="ReedAnyshare sync core" />
+        </desktop:Extension>
+      </Extensions>
+    </Application>
+    <!-- Cloud Files API (CfAPI) provider; not shown in the app list. -->
+    <Application Id="ReedAnyshareFileProvider" Executable="AnyShareNativeWindows.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="ReedAnyshare File Provider"
+        Description="ReedAnyshare Cloud Files API provider"
+        BackgroundColor="#1258A8"
+        AppListEntry="none"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png" />
+      <Extensions>
+        <desktop3:Extension Category="windows.cloudFiles">
+          <desktop3:CloudFiles />
+        </desktop3:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>
